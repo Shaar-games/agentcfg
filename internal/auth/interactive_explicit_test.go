@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 )
@@ -42,10 +44,67 @@ func TestInteractiveExplicitUsesSavedCredentialsBeforeChallenge(t *testing.T) {
 				t.Fatalf("initial credentials prompted or refreshed incorrectly: prompts=%d refreshes=%d", prompts.Load(), f.refreshes.Load())
 			}
 			state := h.(*interactiveHandler)
-			if state.AuthorizationPending() || state.AuthorizationAttempts() != 1 {
-				t.Fatalf("first credential access was not accounted for: pending=%t attempts=%d", state.AuthorizationPending(), state.AuthorizationAttempts())
+			if state.AuthorizationPending() || state.AuthorizationAttempts() != uint64(wantRefreshes) {
+				t.Fatalf("only a refresh should extend discovery after a credential lookup: pending=%t attempts=%d", state.AuthorizationPending(), state.AuthorizationAttempts())
 			}
 		})
+	}
+}
+
+type delayedCredentialStore struct {
+	*fileStore
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *delayedCredentialStore) Load(ctx context.Context, key string) ([]byte, error) {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-s.release:
+		return s.fileStore.Load(ctx, key)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestInteractiveCredentialLookupIsNotPendingAuthorization(t *testing.T) {
+	f := newOAuthFixture(t)
+	store := &delayedCredentialStore{fileStore: testStore(t), started: make(chan struct{}, 1), release: make(chan struct{})}
+	f.authorize(t, store.fileStore)
+	h, err := NewInteractiveHandler(t.Context(), f.server, Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		source, err := h.TokenSource(ctx)
+		if err == nil && source == nil {
+			err = fmt.Errorf("lookup did not return the saved grant")
+		}
+		finished <- err
+	}()
+	select {
+	case <-store.started:
+	case <-ctx.Done():
+		t.Fatal("lookup did not read the store")
+	}
+	state := h.(*interactiveHandler)
+	if state.AuthorizationPending() || state.AuthorizationAttempts() != 0 {
+		t.Fatal("a blocked cache read was counted as authorization")
+	}
+	close(store.release)
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("credentials did not load after releasing the store")
 	}
 }
 

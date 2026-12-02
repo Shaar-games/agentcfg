@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -102,11 +103,19 @@ func Logout(ctx context.Context, server config.Server, opts Options) error {
 	if err := store.Delete(ctx, key); err != nil {
 		return err
 	}
-	// Remember only that this resource has required OAuth. Tokens, client
-	// secrets and granted scopes are removed; the next inspection stays local.
-	return saveAuthorizationRequirement(ctx, store, &authorizationRequirement{
+	// Keep the observed discovery location so login still works for servers
+	// that challenge only protected tools. Drop the rejected grant and scopes.
+	previous, err := loadAuthorizationRequirement(ctx, store, key)
+	if err != nil {
+		return err
+	}
+	requirement := &authorizationRequirement{
 		Version: 1, Identity: key, Required: true,
-	})
+	}
+	if previous != nil {
+		requirement.ResourceMetadataURL = previous.ResourceMetadataURL
+	}
+	return saveAuthorizationRequirement(ctx, store, requirement)
 }
 
 // Login initializes a real MCP connection through the official SDK. It succeeds
@@ -134,7 +143,8 @@ func Login(ctx context.Context, server config.Server, opts Options) error {
 	if err != nil {
 		return err
 	}
-	if requirementApplies(requirement, record) {
+	pending := requirementApplies(requirement, record)
+	if pending {
 		// A tools/call scope challenge must survive a separate manual login,
 		// whose initialize request may require fewer scopes than the failed tool.
 		opts.requiredScopes = unionScopes(opts.requiredScopes, requirement.Scopes)
@@ -160,11 +170,21 @@ func Login(ctx context.Context, server config.Server, opts Options) error {
 		return safeError("OAuth MCP login", err)
 	}
 	closeErr := session.Close()
+	handler := h.(*handler)
+	if !handler.persisted.Load() && pending && closeErr == nil {
+		// Some servers allow anonymous initialization and challenge only
+		// protected operations. Reuse the observed discovery parameters for
+		// this explicit login without resending the rejected operation.
+		request := (&http.Request{Method: http.MethodPost, URL: u}).WithContext(ctx)
+		if err := handler.authorize(ctx, request, requirement.response(), requirement.Scopes); err != nil {
+			return err
+		}
+	}
 	status, err := Inspect(ctx, server, opts)
 	if err != nil {
 		return err
 	}
-	if !h.(*handler).persisted.Load() || !status.Stored {
+	if !handler.persisted.Load() || !status.Stored {
 		return fmt.Errorf("server completed MCP initialization without a new OAuth grant; no new login was recorded")
 	}
 	if status.LoginRequired {

@@ -269,15 +269,19 @@ func (h *handler) Authorize(ctx context.Context, request *http.Request, response
 		}
 		return fmt.Errorf("OAuth authorization requires an HTTP challenge")
 	}
-	required, err := requestedAuthorizationScopes(response)
+	challenge, err := requestedAuthorizationChallenge(response)
 	if err != nil {
 		_ = response.Body.Close()
 		return err
 	}
-	if err := noteAuthorizationChallenge(ctx, h.store, h.locker, h.key, request.Header.Get("Authorization"), required); err != nil {
+	if err := recordAuthorizationChallenge(ctx, h.store, h.locker, h.key, request.Header.Get("Authorization"), challenge); err != nil {
 		_ = response.Body.Close()
 		return err
 	}
+	return h.authorize(ctx, request, response, challenge.scopes)
+}
+
+func (h *handler) authorize(ctx context.Context, request *http.Request, response *http.Response, scopes []string) error {
 	if !h.interactive {
 		_ = response.Body.Close()
 		return ErrLoginRequired
@@ -289,7 +293,7 @@ func (h *handler) Authorize(ctx context.Context, request *http.Request, response
 		_ = response.Body.Close()
 		return ctx.Err()
 	}
-	h.challengeScopes = required
+	h.challengeScopes = scopes
 	defer func() { h.challengeScopes = nil }()
 	if err := h.sdk.Authorize(ctx, request, response); err != nil {
 		if errors.Is(err, ErrLoginRequired) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -302,13 +306,16 @@ func (h *handler) Authorize(ctx context.Context, request *http.Request, response
 
 // Returning nil authorizes the SDK to repeat the failed HTTP request. Ordinary
 // 403 responses must stop here: only Bearer insufficient_scope requests consent.
-func requestedAuthorizationScopes(response *http.Response) ([]string, error) {
+func requestedAuthorizationChallenge(response *http.Response) (authorizationChallenge, error) {
 	challenges, err := oauthex.ParseWWWAuthenticate(response.Header.Values("WWW-Authenticate"))
 	if err != nil {
-		return nil, safeError("parse OAuth challenge", err)
+		return authorizationChallenge{}, safeError("parse OAuth challenge", err)
 	}
-	var rawScopes, challengeError string
+	var rawScopes, challengeError, metadataURL string
 	for _, challenge := range challenges {
+		if metadataURL == "" {
+			metadataURL = challenge.Params["resource_metadata"]
+		}
 		if strings.EqualFold(challenge.Scheme, "bearer") {
 			// Match the SDK's selection of the first Bearer scope and error.
 			// Other challenges may describe alternative protection spaces.
@@ -321,13 +328,18 @@ func requestedAuthorizationScopes(response *http.Response) ([]string, error) {
 		}
 	}
 	if response.StatusCode == http.StatusForbidden && challengeError != "insufficient_scope" {
-		return nil, ErrAccessDenied
+		return authorizationChallenge{}, ErrAccessDenied
 	}
 	scopes := strings.Fields(rawScopes)
 	if !validAuthorizationScopes(scopes) {
-		return nil, fmt.Errorf("OAuth challenge contains invalid scope tokens")
+		return authorizationChallenge{}, fmt.Errorf("OAuth challenge contains invalid scope tokens")
 	}
-	return scopes, nil
+	if metadataURL != "" && allowedURL(metadataURL, config.Server{URL: metadataURL}) != nil {
+		// The guarded SDK client rejects malformed URLs and will try its
+		// well-known discovery locations. Keep only a usable URL on disk.
+		metadataURL = ""
+	}
+	return authorizationChallenge{scopes: scopes, resourceMetadataURL: metadataURL}, nil
 }
 
 type operationError struct {

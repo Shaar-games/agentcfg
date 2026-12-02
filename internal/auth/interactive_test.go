@@ -78,7 +78,7 @@ func TestInteractiveServerDefaultsPreserveCanonicalConfiguration(t *testing.T) {
 	}
 }
 
-func TestInteractivePublicServerDoesNotResolveCredentialStore(t *testing.T) {
+func TestInteractivePublicServerToleratesUnavailableCredentialStore(t *testing.T) {
 	t.Setenv("AGENTCFG_OAUTH_KEY", "irrelevant-invalid-key")
 	home := t.TempDir()
 	server := config.Server{Name: "public", Type: "streamable-http", URL: "https://mcp.example.test/mcp"}
@@ -88,7 +88,7 @@ func TestInteractivePublicServerDoesNotResolveCredentialStore(t *testing.T) {
 	}
 	for range 2 {
 		if source, err := handler.TokenSource(t.Context()); err != nil || source != nil {
-			t.Fatalf("public request touched the secure store: %T %v", source, err)
+			t.Fatalf("public request depended on an unavailable secure store: %T %v", source, err)
 		}
 	}
 	state := handler.(*interactiveHandler)
@@ -122,12 +122,17 @@ func TestInteractiveImplicitLoginReconnectAndLogout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if source, err := handler.TokenSource(t.Context()); err != nil || source != nil {
-			t.Fatalf("new connection must await its first challenge: %T %v", source, err)
-		}
-		request, response := interactiveChallenge(t, f.server.URL, "", http.StatusUnauthorized, "")
-		if err := handler.Authorize(t.Context(), request, response); err != nil {
-			t.Fatal(err)
+		if session == 0 {
+			if source, err := handler.TokenSource(t.Context()); err != nil || source != nil {
+				t.Fatalf("connection without credentials must await its first challenge: %T %v", source, err)
+			}
+			if _, err := os.Stat(store.dir); !os.IsNotExist(err) {
+				t.Fatalf("an anonymous request created a credential directory: %v", err)
+			}
+			request, response := interactiveChallenge(t, f.server.URL, "", http.StatusUnauthorized, "")
+			if err := handler.Authorize(t.Context(), request, response); err != nil {
+				t.Fatal(err)
+			}
 		}
 		assertInteractiveToken(t, handler)
 		if prompts.Load() != 1 || f.registrations.Load() != 1 {
@@ -140,7 +145,7 @@ func TestInteractiveImplicitLoginReconnectAndLogout(t *testing.T) {
 			if source, err := handler.TokenSource(t.Context()); err != nil || source != nil {
 				t.Fatalf("logout did not allow fresh authorization: %T %v", source, err)
 			}
-			request, response = interactiveChallenge(t, f.server.URL, "", http.StatusUnauthorized, "")
+			request, response := interactiveChallenge(t, f.server.URL, "", http.StatusUnauthorized, "")
 			if err := handler.Authorize(t.Context(), request, response); err != nil {
 				t.Fatal(err)
 			}

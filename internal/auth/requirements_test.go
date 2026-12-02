@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -56,6 +57,45 @@ func TestManualAuthorizationRecordsRequirementWithoutDiscovery(t *testing.T) {
 				t.Fatal("challenge changed the configured identity")
 			}
 		})
+	}
+}
+
+func TestManualLoginReusesObservedMetadataAfterAnonymousInitialization(t *testing.T) {
+	const metadataPath = "/custom-protected-resource"
+	f := newOAuthFixtureWithMetadataPath(t, metadataPath)
+	f.noAuth.Store(true)
+	store := testStore(t)
+	h, err := NewInteractiveHandler(t.Context(), f.server, Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, response := interactiveChallenge(t, f.server.URL, "", http.StatusUnauthorized, "")
+	response.Header.Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata=%q, scope="tools.read"`, f.http.URL+metadataPath))
+	if err := h.Authorize(t.Context(), request, response); !errors.Is(err, ErrLoginRequired) {
+		t.Fatalf("manual attempt did not retain the challenge: %v", err)
+	}
+	if f.requests.Load() != 0 {
+		t.Fatal("manual attempt queried discovery before explicit login")
+	}
+	opts := Options{Store: store, AuthorizationCodeFetcher: f.fetch}
+	if err := Login(t.Context(), f.server, opts); err != nil {
+		t.Fatal(err)
+	}
+	if f.metadataReads.Load() != 1 {
+		t.Fatalf("explicit login did not use the custom metadata URL exactly once: %d", f.metadataReads.Load())
+	}
+	status, err := Inspect(t.Context(), f.server, opts)
+	if err != nil || !status.Authenticated || status.LoginRequired {
+		t.Fatalf("explicit login did not satisfy the observed challenge: %+v %v", status, err)
+	}
+	if err := Logout(t.Context(), f.server, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := Login(t.Context(), f.server, opts); err != nil {
+		t.Fatalf("could not sign in again after logout: %v", err)
+	}
+	if f.metadataReads.Load() != 2 {
+		t.Fatalf("logout discarded the custom metadata URL: %d metadata reads", f.metadataReads.Load())
 	}
 }
 

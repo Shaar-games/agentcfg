@@ -32,6 +32,8 @@ type oauthFixture struct {
 	refreshes      atomic.Int32
 	registrations  atomic.Int32
 	requests       atomic.Int32
+	metadataPath   string
+	metadataReads  atomic.Int32
 	noAuth         atomic.Bool
 	refreshStarted chan struct{}
 	refreshBlock   chan struct{}
@@ -41,7 +43,12 @@ type oauthFixture struct {
 
 func newOAuthFixture(t *testing.T) *oauthFixture {
 	t.Helper()
-	f := &oauthFixture{t: t}
+	return newOAuthFixtureWithMetadataPath(t, "/.well-known/oauth-protected-resource/mcp")
+}
+
+func newOAuthFixtureWithMetadataPath(t *testing.T, metadataPath string) *oauthFixture {
+	t.Helper()
+	f := &oauthFixture{t: t, metadataPath: metadataPath}
 	f.http = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.http.Close)
 	f.server = config.Server{Name: "test", Source: "temporary-config", Type: "streamable-http", URL: f.http.URL + "/mcp",
@@ -57,7 +64,10 @@ func (f *oauthFixture) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
-	case "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource":
+	case f.metadataPath, "/.well-known/oauth-protected-resource":
+		if r.URL.Path == f.metadataPath {
+			f.metadataReads.Add(1)
+		}
 		json.NewEncoder(w).Encode(map[string]any{"resource": f.http.URL + "/mcp", "authorization_servers": []string{f.http.URL}, "scopes_supported": []string{"tools.read", "tools.write"}})
 	case "/.well-known/oauth-authorization-server":
 		metadata := map[string]any{
@@ -143,7 +153,7 @@ func (f *oauthFixture) serve(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"access_token": "same-access-token", "token_type": "Bearer", "refresh_token": refresh, "expires_in": 3600, "scope": "tools.read offline_access"})
 	case "/mcp":
 		if r.Header.Get("Authorization") != "Bearer same-access-token" && !f.noAuth.Load() {
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Bearer resource_metadata=%q", f.http.URL+"/.well-known/oauth-protected-resource/mcp"))
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Bearer resource_metadata=%q", f.http.URL+f.metadataPath))
 			w.WriteHeader(401)
 			io.WriteString(w, "{}")
 			return

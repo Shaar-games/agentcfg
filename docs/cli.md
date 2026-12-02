@@ -151,9 +151,11 @@ Use the canonical name shown by `agentcfg list`. A URL-only HTTP definition can
 discover OAuth and register a client when the provider supports it; no `oauth`
 block needs to be added to `mcp.json`. Providers requiring a preregistered client
 use the [per-server OAuth settings](configuration.md#oauth-for-http-mcp-servers).
-Login stores the grant encrypted and verifies MCP initialization. Reconnect a
-client that stopped after the earlier login-required error. Logout deletes the
-local grant; it does not revoke the provider's tokens.
+Login stores the grant encrypted and verifies MCP initialization. If
+initialization is public and an individual tool asks for OAuth, run the login
+command shown in that tool's error, then retry the tool yourself. Reconnect a
+client that stopped after a login-required error. Logout deletes the local grant;
+it does not revoke the provider's tokens.
 
 Automatic browser login is an opt-in for `connect`:
 

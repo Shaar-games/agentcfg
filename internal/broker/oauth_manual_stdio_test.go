@@ -93,7 +93,23 @@ func TestOAuthStdioManualLoginWithoutAuthorizationCapability(t *testing.T) {
 }
 
 func TestOAuthStdioManualToolStepUpSurvivesSeparateLogin(t *testing.T) {
+	for _, test := range []struct {
+		name                string
+		anonymousInitialize bool
+	}{
+		{name: "authenticated initialization"},
+		{name: "anonymous initialization", anonymousInitialize: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testOAuthStdioManualToolStepUp(t, test.anonymousInitialize)
+		})
+	}
+}
+
+func testOAuthStdioManualToolStepUp(t *testing.T, anonymousInitialize bool) {
+	t.Helper()
 	f := newOAuthStdioFixture(t)
+	f.public.Store(anonymousInitialize)
 	root := oauthStdioHome(t, f.http.URL+"/mcp", "shared", nil)
 	loaded, err := config.Load(root)
 	if err != nil {
@@ -109,7 +125,11 @@ func TestOAuthStdioManualToolStepUpSurvivesSeparateLogin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	login()
+	var initialGrants int32
+	if !anonymousInitialize {
+		login()
+		initialGrants = 1
+	}
 	serveOAuthStdioBroker(t, root)
 	peer := connectOAuthStdio(t, root, nil)
 	peer.initialize(t)
@@ -123,7 +143,7 @@ func TestOAuthStdioManualToolStepUpSurvivesSeparateLogin(t *testing.T) {
 	if err != nil || !status.LoginRequired || !slices.Contains(status.RequiredScopes, "tools.write") {
 		t.Fatalf("tool scope requirement was not retained: %+v %v", status, err)
 	}
-	if f.browserCalls.Load() != 1 || f.exchanges.Load() != 1 || f.registrations.Load() != 1 {
+	if f.browserCalls.Load() != initialGrants || f.exchanges.Load() != initialGrants || f.registrations.Load() != initialGrants {
 		t.Fatal("manual tool failure silently initiated OAuth")
 	}
 	login()
@@ -141,7 +161,8 @@ func TestOAuthStdioManualToolStepUpSurvivesSeparateLogin(t *testing.T) {
 		t.Fatal("login replayed an earlier failed tool")
 	}
 	peer.call(t, "user-retries-write", true)
-	if f.toolCalls.Load() != 2 || f.toolEffects.Load() != 1 || f.browserCalls.Load() != 2 || f.exchanges.Load() != 2 {
+	if f.toolCalls.Load() != 2 || f.toolEffects.Load() != 1 || f.bearerToolCalls.Load() != initialGrants+1 ||
+		f.browserCalls.Load() != initialGrants+1 || f.exchanges.Load() != initialGrants+1 {
 		t.Fatal("explicit retry did not execute once with the new grant")
 	}
 	after, err := config.Load(root)

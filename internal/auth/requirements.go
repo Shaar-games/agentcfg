@@ -5,21 +5,27 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"net/http"
 	"strings"
 )
 
-// An observed challenge is diagnostic state, separate from credentials. Keep it
+// An observed challenge is local state, separate from credentials. Keep it
 // in the same encrypted Store and bind it to the exact rejected grant. A later
 // successful login or refresh changes Generation and supersedes this hint once
 // the grant includes every permission that the resource actually required.
 type authorizationRequirement struct {
-	Version    int      `json:"version"`
-	Identity   string   `json:"identity"`
-	Generation string   `json:"generation,omitempty"`
-	Required   bool     `json:"required"`
-	Scopes     []string `json:"scopes,omitempty"`
+	Version             int      `json:"version"`
+	Identity            string   `json:"identity"`
+	Generation          string   `json:"generation,omitempty"`
+	Required            bool     `json:"required"`
+	Scopes              []string `json:"scopes,omitempty"`
+	ResourceMetadataURL string   `json:"resourceMetadataUrl,omitempty"`
+}
+
+type authorizationChallenge struct {
+	scopes              []string
+	resourceMetadataURL string
 }
 
 func authorizationRequirementKey(key string) string {
@@ -76,13 +82,28 @@ func requirementApplies(requirement *authorizationRequirement, record *credentia
 		(record == nil || requirement.Generation == record.Generation || !includesScopes(record.Scopes, requirement.Scopes))
 }
 
+// response reconstructs only the discovery parameters from the observed
+// challenge. The SDK still validates the resource and endpoint on each login.
+func (r *authorizationRequirement) response() *http.Response {
+	header := make(http.Header)
+	var parameters []string
+	if len(r.Scopes) != 0 {
+		parameters = append(parameters, `scope="`+strings.Join(r.Scopes, " ")+`"`)
+	}
+	if r.ResourceMetadataURL != "" {
+		metadata := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(r.ResourceMetadataURL)
+		parameters = append(parameters, `resource_metadata="`+metadata+`"`)
+	}
+	if len(parameters) != 0 {
+		header.Set("WWW-Authenticate", "Bearer "+strings.Join(parameters, ", "))
+	}
+	return &http.Response{StatusCode: http.StatusUnauthorized, Header: header, Body: http.NoBody}
+}
+
 // Observe only a real resource challenge. A fresh token saved by another
 // process must not be declared invalid because an older request lacked it.
 // Existing unresolved scopes for the same grant accumulate across requests.
-func noteAuthorizationChallenge(ctx context.Context, store Store, locker Locker, key, authorization string, scopes []string) error {
-	if !validAuthorizationScopes(scopes) {
-		return fmt.Errorf("OAuth challenge contains invalid scope tokens")
-	}
+func recordAuthorizationChallenge(ctx context.Context, store Store, locker Locker, key, authorization string, challenge authorizationChallenge) error {
 	unlock, err := locker.Lock(ctx, key)
 	if err != nil {
 		return err
@@ -96,7 +117,10 @@ func noteAuthorizationChallenge(ctx context.Context, store Store, locker Locker,
 	if err != nil {
 		return err
 	}
-	requirement := &authorizationRequirement{Version: 1, Identity: key, Scopes: unionScopes(scopes)}
+	requirement := &authorizationRequirement{
+		Version: 1, Identity: key, Scopes: unionScopes(challenge.scopes),
+		ResourceMetadataURL: challenge.resourceMetadataURL,
+	}
 	if record == nil {
 		requirement.Required = true
 	} else {
@@ -104,9 +128,12 @@ func noteAuthorizationChallenge(ctx context.Context, store Store, locker Locker,
 		requirement.Required = record.RefreshInProgress ||
 			(!record.Token.Valid() && record.Token.RefreshToken == "") ||
 			(authorization != "" && authorization == "Bearer "+record.Token.AccessToken) ||
-			!includesScopes(record.Scopes, scopes)
+			!includesScopes(record.Scopes, challenge.scopes)
 	}
 	if requirementApplies(previous, record) {
+		if !requirement.Required || requirement.ResourceMetadataURL == "" {
+			requirement.ResourceMetadataURL = previous.ResourceMetadataURL
+		}
 		requirement.Required = true
 		requirement.Scopes = unionScopes(previous.Scopes, requirement.Scopes)
 	}

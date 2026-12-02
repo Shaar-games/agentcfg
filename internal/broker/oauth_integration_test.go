@@ -530,14 +530,22 @@ func TestOAuthStdioURLOnlyAuthenticatesAndReusesCredentials(t *testing.T) {
 	}
 }
 
-func TestOAuthStdioExplicitOAuthReusesGrantWithoutChallenge(t *testing.T) {
-	f := newOAuthStdioFixture(t)
-	root := oauthStdioHome(t, f.http.URL+"/mcp", "isolated", nil)
+func oauthStdioServer(t *testing.T, root string) config.Server {
+	t.Helper()
 	loaded, err := config.Load(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := auth.InteractiveServer(loaded.Servers["fixture"])
+	server, ok := loaded.Servers["fixture"]
+	if !ok {
+		t.Fatalf("missing OAuth fixture server: %v", loaded.Warnings)
+	}
+	return server
+}
+
+func configureExplicitOAuthStdio(t *testing.T, root string) config.Server {
+	t.Helper()
+	server := auth.InteractiveServer(oauthStdioServer(t, root))
 	if server.OAuth == nil {
 		t.Fatal("fixture did not obtain an explicit OAuth policy")
 	}
@@ -548,6 +556,45 @@ func TestOAuthStdioExplicitOAuthReusesGrantWithoutChallenge(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".agentcfg", "mcp.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return server
+}
+
+func loginOAuthStdioFixture(t *testing.T, root string, f *oauthStdioFixture, server config.Server) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := auth.Login(ctx, server, auth.Options{Home: root, AuthorizationCodeFetcher: func(ctx context.Context, args *sdkauth.AuthorizationArgs) (*sdkauth.AuthorizationResult, error) {
+		return f.fetch(ctx, server.OAuth.RedirectURL, args)
+	}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOAuthStdioURLOnlyUsesManualGrantOnFreshBackend(t *testing.T) {
+	f := newOAuthStdioFixture(t)
+	root := oauthStdioHome(t, f.http.URL+"/mcp", "shared", nil)
+	loginOAuthStdioFixture(t, root, f, auth.InteractiveServer(oauthStdioServer(t, root)))
+	challenges := f.challenges.Load()
+	// This server also accepts anonymous requests, so the first connection
+	// through the broker will never receive a challenge that could load the grant.
+	f.public.Store(true)
+	serveOAuthStdioBroker(t, root)
+	peer := connectOAuthStdio(t, root, nil)
+	peer.initialize(t)
+	peer.call(t, "reuse-manual-grant", true)
+	if f.toolCalls.Load() != 1 || f.bearerToolCalls.Load() != 1 {
+		t.Fatalf("fresh URL-only backend lost its saved identity: tools=%d with_saved_bearer=%d", f.toolCalls.Load(), f.bearerToolCalls.Load())
+	}
+	if f.challenges.Load() != challenges || f.browserCalls.Load() != 1 || f.exchanges.Load() != 1 {
+		t.Fatalf("cached grant triggered a new challenge or login: challenges=%d want=%d browsers=%d exchanges=%d", f.challenges.Load(), challenges, f.browserCalls.Load(), f.exchanges.Load())
+	}
+	assertOAuthStdioSecretsAbsent(t, peer, f.http.URL)
+}
+
+func TestOAuthStdioExplicitOAuthReusesGrantWithoutChallenge(t *testing.T) {
+	f := newOAuthStdioFixture(t)
+	root := oauthStdioHome(t, f.http.URL+"/mcp", "isolated", nil)
+	configureExplicitOAuthStdio(t, root)
 	serveOAuthStdioBroker(t, root)
 	first := connectOAuthStdio(t, root, f.fetch)
 	first.initialize(t)
@@ -778,6 +825,32 @@ func TestOAuthStdioModernDiscoveryKeepsBudgetAfterConsent(t *testing.T) {
 	// At the five-second probe deadline OAuth has already finished, but its
 	// authenticated retry still owns the normal request budget.
 	testOAuthStdioModernDiscovery(t, 4800*time.Millisecond, 500*time.Millisecond)
+}
+
+func TestOAuthStdioCachedGrantKeepsShortDiscoveryProbe(t *testing.T) {
+	f := newOAuthStdioFixture(t)
+	root := oauthStdioHome(t, f.http.URL+"/mcp", "shared", nil)
+	server := configureExplicitOAuthStdio(t, root)
+	loginOAuthStdioFixture(t, root, f, server)
+	challenges, discovers, initializes := f.challenges.Load(), f.discovers.Load(), f.initializes.Load()
+
+	// Simulate a legacy server that accepts initialize but leaves discovery
+	// hanging. A routine token lookup must not extend the five-second probe.
+	f.discoveryDelay.Store(int64(30 * time.Second))
+	serveOAuthStdioBroker(t, root)
+	peer := connectOAuthStdioWithin(t, root, nil, 25*time.Second)
+	_ = peer.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := peer.writer.Write(modernMessage("probe", "server/discover", nil)); err != nil {
+		t.Fatal(err)
+	}
+	response := peer.readWithin(t, "probe", false, 10*time.Second)
+	if !strings.Contains(string(response["error"]), "legacy initialization may be available") {
+		t.Fatalf("expected the short discovery timeout: %s", response["error"])
+	}
+	peer.initialize(t)
+	if f.challenges.Load() != challenges || f.browserCalls.Load() != 1 || f.discovers.Load() != discovers+1 || f.initializes.Load() != initializes+1 {
+		t.Fatalf("expected one authenticated discovery probe and legacy fallback: challenges=%d browsers=%d discovers=%d initializes=%d", f.challenges.Load()-challenges, f.browserCalls.Load(), f.discovers.Load()-discovers, f.initializes.Load()-initializes)
+	}
 }
 
 func testOAuthStdioModernDiscovery(t *testing.T, browserDelay, responseDelay time.Duration) {

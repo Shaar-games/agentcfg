@@ -66,10 +66,10 @@ func InteractiveServer(server config.Server) config.Server {
 }
 
 // NewInteractiveHandler supports browser consent supplied by the caller, without
-// opening a browser or listener itself. Explicit OAuth uses stored credentials
-// from the first request. URL-only servers defer store access until a challenge,
-// so public HTTP servers work without a configured secure store. Pass the original
-// server configuration; this constructor supplies InteractiveServer defaults.
+// opening a browser or listener itself. A URL-only server can use a saved grant
+// on its first request, but works without a secure store until it challenges.
+// Pass the original server configuration; this constructor supplies
+// InteractiveServer defaults.
 func NewInteractiveHandler(ctx context.Context, server config.Server, opts Options) (sdkauth.OAuthHandler, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -106,7 +106,7 @@ type interactiveState struct {
 
 var nextInteractiveStore atomic.Uint64
 
-func (h *interactiveHandler) credentials(ctx context.Context) (*interactiveState, error) {
+func (h *interactiveHandler) credentials(ctx context.Context, cachedOnly bool) (*interactiveState, error) {
 	h.mu.Lock()
 	state := h.state
 	h.mu.Unlock()
@@ -127,15 +127,31 @@ func (h *interactiveHandler) credentials(ctx context.Context) (*interactiveState
 	}
 	store, locker, err := resolveStore(h.options)
 	if err != nil {
+		if cachedOnly {
+			// A public server can work without a configured store. If it
+			// challenges, credential setup reports the original error.
+			return nil, ctx.Err()
+		}
 		return nil, err
+	}
+	if cachedOnly {
+		// Loading is read-only. The token source takes the transaction lock
+		// and reads again before using or refreshing any stored grant.
+		if _, err := loadRecord(ctx, store, h.key); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, nil
+			}
+			return nil, err
+		}
 	}
 	client, err := newHTTPClient(h.server, h.options.HTTPClient)
 	if err != nil {
 		return nil, err
 	}
 	base := context.WithValue(context.Background(), oauth2.HTTPClient, client)
-	state = &interactiveState{store: store, locker: locker,
-		source: managedTokenSource(base, store, locker, h.key, &scopeState{}, h.server.OAuth),
+	source := managedTokenSource(base, store, locker, h.key, &scopeState{}, h.server.OAuth)
+	source.onRefresh = h.beginAuthorization
+	state = &interactiveState{store: store, locker: locker, source: source,
 		flowID: interactiveStoreIdentity(store) + ":" + h.key,
 	}
 	h.mu.Lock()
@@ -162,24 +178,12 @@ func (h *interactiveHandler) TokenSource(ctx context.Context) (oauth2.TokenSourc
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	h.mu.Lock()
-	state := h.state
-	h.mu.Unlock()
-	if state == nil && !h.explicit {
-		return nil, nil
+	state, err := h.credentials(ctx, !h.explicit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	h.pending.Add(1)
-	h.attempts.Add(1)
-	defer h.pending.Add(-1)
-	if state == nil {
-		var err error
-		state, err = h.credentials(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, err
-		}
+	if err != nil || state == nil {
+		return nil, err
 	}
 	token, err := state.source.token(ctx)
 	if err := ctx.Err(); err != nil {
@@ -207,15 +211,20 @@ func needsInteractiveConsent(err error) bool {
 	return errors.As(err, &retrieve) && retrieve.ErrorCode == "invalid_grant"
 }
 
-// AuthorizationPending reports whether a caller is waiting for stored credentials,
-// refresh, discovery, registration, shared consent, or token exchange. It does not
-// expose URLs or credentials and does not extend the caller's request context.
+// AuthorizationPending reports whether a caller is waiting for consent,
+// discovery, registration, token exchange or refresh.
 func (h *interactiveHandler) AuthorizationPending() bool { return h.pending.Load() != 0 }
 
-// AuthorizationAttempts counts credential and authorization operations so a short
-// discovery probe can notice OAuth activity even if it finished before the timer.
-// URL-only requests that have never received a challenge do not increment it.
+// AuthorizationAttempts counts challenges and refresh operations so a short
+// discovery probe can notice them even if they finished before the timer.
+// A successful lookup of a valid cached token does not count as an attempt.
 func (h *interactiveHandler) AuthorizationAttempts() uint64 { return h.attempts.Load() }
+
+func (h *interactiveHandler) beginAuthorization() func() {
+	h.pending.Add(1)
+	h.attempts.Add(1)
+	return func() { h.pending.Add(-1) }
+}
 
 func (h *interactiveHandler) Authorize(ctx context.Context, request *http.Request, response *http.Response) error {
 	if response == nil || response.Body == nil || request == nil || request.URL == nil {
@@ -231,21 +240,21 @@ func (h *interactiveHandler) Authorize(ctx context.Context, request *http.Reques
 		_ = response.Body.Close()
 		return err
 	}
-	h.pending.Add(1)
-	h.attempts.Add(1)
-	defer h.pending.Add(-1)
 	_ = response.Body.Close()
-	required, err := requestedAuthorizationScopes(response)
+	challenge, err := requestedAuthorizationChallenge(response)
 	if err != nil {
 		return err
 	}
-	state, err := h.credentials(ctx)
+	done := h.beginAuthorization()
+	defer done()
+	state, err := h.credentials(ctx, false)
 	if err != nil {
 		return err
 	}
-	if err := noteAuthorizationChallenge(ctx, state.store, state.locker, h.key, request.Header.Get("Authorization"), required); err != nil {
+	if err := recordAuthorizationChallenge(ctx, state.store, state.locker, h.key, request.Header.Get("Authorization"), challenge); err != nil {
 		return err
 	}
+	required := challenge.scopes
 	u := *request.URL
 	headers, status := response.Header.Clone(), response.StatusCode
 	method, requestHeaders := request.Method, request.Header.Clone()
@@ -254,8 +263,8 @@ func (h *interactiveHandler) Authorize(ctx context.Context, request *http.Reques
 		owned, consented, err := interactiveLogins.run(ctx, state.flowID, func(flowContext context.Context) (bool, error) {
 			token, tokenErr := state.source.token(flowContext)
 			if tokenErr == nil && authorization != "Bearer "+token.AccessToken && includesScopes(state.source.scopes.get(), required) {
-				// Another handler/process may already have completed consent, or
-				// this is the first challenge after a broker restart.
+				// Another handler or process may have completed consent since
+				// the failed request was sent.
 				return false, nil
 			}
 			if tokenErr != nil && !needsInteractiveConsent(tokenErr) {
@@ -274,8 +283,9 @@ func (h *interactiveHandler) Authorize(ctx context.Context, request *http.Reques
 			}
 			req := (&http.Request{Method: method, URL: &u, Header: requestHeaders.Clone()}).WithContext(flowContext)
 			resp := &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(""))}
-			err = oauth.Authorize(flowContext, req, resp)
-			return oauth.(*handler).persisted.Load(), err
+			handler := oauth.(*handler)
+			err = handler.authorize(flowContext, req, resp, required)
+			return handler.persisted.Load(), err
 		})
 		if err != nil || owned {
 			return err

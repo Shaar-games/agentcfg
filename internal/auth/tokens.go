@@ -116,6 +116,7 @@ type tokenSource struct {
 	clientID    string
 	issuer      string
 	secretEnv   string
+	onRefresh   func() (done func())
 }
 
 func (s *tokenSource) Token() (*oauth2.Token, error) {
@@ -210,6 +211,10 @@ func (s *tokenSource) token(operation context.Context) (*oauth2.Token, error) {
 	refreshContext, err := withRefreshResource(ctx, record.Config.Endpoint.TokenURL, record.Resource)
 	if err != nil {
 		return nil, err
+	}
+	if s.onRefresh != nil {
+		done := s.onRefresh()
+		defer done()
 	}
 	token, err := record.Config.TokenSource(refreshContext, &record.Token).Token()
 	if err != nil {
