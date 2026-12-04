@@ -177,10 +177,11 @@ func TestConnectCLIAutoAuthPolicyAndPendingInitialization(t *testing.T) {
 					t.Fatalf("automatic diagnostics disclosed OAuth material %q", secret)
 				}
 			}
-			// Login may add encrypted state, but canonical source bytes stay exact.
-			after := projectSnapshot(t, filepath.Join(home, ".agentcfg"))
+			// Login may add encrypted credentials, but canonical source bytes stay
+			// exact. Read those files directly: a full tree snapshot also opens
+			// the credential lock, which Windows rejects while the broker holds it.
 			for _, name := range []string{"mcp.json", "agentcfg.json"} {
-				if sources[name] != after[name] {
+				if sources[name] != fileDigest(t, filepath.Join(home, ".agentcfg", name)) {
 					t.Fatalf("connection modified canonical %s", name)
 				}
 			}

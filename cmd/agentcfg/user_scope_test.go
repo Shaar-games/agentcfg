@@ -22,6 +22,15 @@ func writeScopeFixture(t *testing.T, path, contents string) {
 	}
 }
 
+func fileDigest(t *testing.T, path string) string {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(content))
+}
+
 func projectSnapshot(t *testing.T, root string) map[string]string {
 	t.Helper()
 	result := make(map[string]string)
