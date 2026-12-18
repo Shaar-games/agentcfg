@@ -177,7 +177,7 @@ func spawn(root string, endpoint ipc.Endpoint) error {
 	if err != nil {
 		return err
 	}
-	logPath := filepath.Join(endpoint.Directory, "broker.log")
+	logPath := brokerLog(endpoint)
 	if info, err := os.Stat(logPath); err == nil && info.Size() > 4<<20 {
 		_ = os.Remove(logPath + ".previous")
 		_ = os.Rename(logPath, logPath+".previous")

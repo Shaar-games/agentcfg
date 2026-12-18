@@ -214,7 +214,9 @@ A minimal `plugin.json` is:
 }
 ~~~
 
-The required name uses 1–64 ASCII lowercase letters, numbers, dots or hyphens, begins and ends with an alphanumeric character, and contains neither `--` nor `..`. Optional metadata fields are `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` and `extensions`.
+The required name uses 1–64 ASCII lowercase letters, numbers, dots or hyphens, begins and ends with an alphanumeric character, and contains neither `--` nor `..`. Optional metadata fields are `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` and `extensions`. `displayName` is accepted on schema 1.0.0 and 1.1.0.
+
+Schema `https://agent-plugins.org/schemas/1.1.0/plugin.schema.json` is also accepted. It may add `icon`, `privacyPolicyUrl`, and `termsOfServiceUrl`. The two legal URLs are type-checked and are neither stored nor fetched. An `assets/icon.png` file is recorded when `icon` is omitted. Hook event names in the manifest or in `hooks.json` are recognized and are not executed. Unknown component fields are reported and do not reject the rest of the plugin. A manifest that fails to load is remembered so a later sync does not delete that plugin's managed copies.
 
 Metadata is checked by its specified JSON type. Version, URL, email and license strings are not rejected for lacking a particular external format. An author object permits only string fields `name`, `email` and `url`; keywords must be strings.
 

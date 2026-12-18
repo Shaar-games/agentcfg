@@ -18,6 +18,14 @@ import (
 
 type Options struct {
 	Root, Home, Binary, Scope, SkillMode string
+	// Only limits this plan to the named categories: mcp, skills, instructions.
+	// An empty list is a full sync of all three. Any other value is an error
+	// and BuildPlan writes nothing.
+	Only []string
+	// Plugin, Skill, Server, and Harness narrow an otherwise full sync.
+	// Empty values do not filter. Zero values of every field above keep today's
+	// full sync. Unselected owned entries are left in place, including ownership.
+	Plugin, Skill, Server, Harness string
 	// AdoptExisting is reserved for explicitly confirmed init --apply imports.
 	// Every existing entry also needs a scanner-captured proof below.
 	AdoptExisting bool
@@ -62,6 +70,8 @@ type Plan struct {
 	rootIdentity          os.FileInfo
 	baseIdentity          os.FileInfo
 	canonicalIdentity     os.FileInfo
+	selection             selection
+	loadFaults            []string
 }
 
 func freshManifest() manifest {
@@ -145,7 +155,13 @@ func normalizeOptions(c *config.Config, opts Options) (Options, error) {
 // unless explicit scanner proofs and adoption consent authorize those entries.
 // Changes to previously managed content always remain conflicts.
 func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
-	opts, err := normalizeOptions(c, opts)
+	// Validate the category list before any path resolution so an unknown
+	// selection cannot create or rewrite native files.
+	sel, err := parseSelection(opts)
+	if err != nil {
+		return nil, err
+	}
+	opts, err = normalizeOptions(c, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +170,8 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 		base = opts.Home
 	}
 	p := &Plan{root: opts.Root, base: base, statePath: filepath.Join(opts.Root, ".agentcfg", "sync-"+opts.Scope+".json"),
-		state: freshManifest(), Changes: []Change{}, Warnings: append([]string{}, c.Warnings...)}
+		state: freshManifest(), Changes: []Change{}, Warnings: append([]string{}, c.Warnings...), selection: sel}
+	p.noteLoadFaults(c.LoadFaults)
 	p.rootIdentity, err = os.Lstat(p.root)
 	if err != nil {
 		return nil, err
@@ -204,16 +221,23 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 	}
 	knownPaths := map[string]bool{}
 	for _, t := range all {
+		processMCP := p.selection.mcp && p.selection.allowsHarness(t.name)
 		desired := map[string]map[string]any{}
-		if selected[t.name] {
+		if processMCP && selected[t.name] {
 			for name, server := range c.Servers {
-				if config.Allows(server.Harnesses, t.name) {
+				if config.Allows(server.Harnesses, t.name) && p.selection.allowsServer(name, server) {
 					desired[name] = proxyEntry(t, opts.Binary, c.Root, name)
 				}
 			}
 		}
 		for _, native := range configTargets(base, opts.Scope, t) {
 			knownPaths[native.path] = true
+			if !processMCP {
+				// This category or harness is outside the selection. Keep its
+				// ownership and do not read or rewrite the native file.
+				p.retainConfig(native.path, old)
+				continue
+			}
 			adopting := p.adoption != nil && len(p.adoption.mcp[native.path]) != 0
 			if !selected[t.name] && len(old.Configs[native.path]) == 0 && !adopting {
 				continue
@@ -232,7 +256,18 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 				if err := ensureNoSymlinkParents(base, native.path); err != nil {
 					return nil, err
 				}
-				if err := p.planConfig(native, desired, old); err != nil {
+				planned := desired
+				if !adopting {
+					hold, next, err := p.preparePreservedMCP(native, desired, old)
+					if err != nil {
+						return nil, err
+					}
+					if hold {
+						continue
+					}
+					planned = next
+				}
+				if err := p.planConfig(native, planned, old); err != nil {
 					return nil, err
 				}
 			}
@@ -241,9 +276,19 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 			return nil, err
 		}
 	}
-	if opts.Scope == "user" {
-		if err := p.planSharedSkills(c, old); err != nil {
-			return nil, err
+	if !p.selection.skills {
+		for path, record := range old.Skills {
+			p.state.Skills[path] = record
+		}
+	} else if opts.Scope == "user" {
+		var sharedErr error
+		if p.limitSkillChanges() {
+			sharedErr = p.planSharedSkillsFiltered(c, old)
+		} else {
+			sharedErr = p.planSharedSkills(c, old)
+		}
+		if sharedErr != nil {
+			return nil, sharedErr
 		}
 	}
 

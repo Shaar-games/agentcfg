@@ -10,7 +10,10 @@ import (
 	"agentcfg/internal/config"
 )
 
-const pluginSchema = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+const (
+	pluginSchema    = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+	pluginSchemaV11 = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
+)
 
 type pluginInfo struct {
 	Name, Path, Description, Problem string
@@ -57,11 +60,13 @@ func discoverPlugins(root string, cfg *config.Config) []pluginInfo {
 			continue
 		}
 		var document struct {
-			Schema      string `json:"$schema"`
-			Name        string `json:"name"`
-			Description string `json:"description"`
+			Schema      string          `json:"$schema"`
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			DisplayName json.RawMessage `json:"displayName"`
+			Icon        json.RawMessage `json:"icon"`
 		}
-		if json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &document) != nil || document.Schema != pluginSchema || document.Name == "" {
+		if json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &document) != nil || !supportedPluginSchema(document.Schema) || document.Name == "" || !optionalJSONString(document.DisplayName) || (document.Schema == pluginSchemaV11 && !optionalJSONString(document.Icon)) {
 			item.Problem = "Unsupported or invalid plugin manifest"
 			plugins = append(plugins, item)
 			continue
@@ -78,16 +83,43 @@ func discoverPlugins(root string, cfg *config.Config) []pluginInfo {
 				item.Skills++
 			}
 		}
-		for _, warning := range cfg.Warnings {
-			if strings.Contains(warning, path+string(filepath.Separator)) || strings.Contains(warning, path+":") {
-				item.Problem = "One or more components failed validation"
-				break
-			}
+		if problem := componentProblem(path, cfg.Warnings); problem != "" {
+			item.Problem = problem
 		}
 		item.Valid = item.Problem == ""
 		plugins = append(plugins, item)
 	}
 	return plugins
+}
+
+func supportedPluginSchema(schema string) bool {
+	return schema == pluginSchema || schema == pluginSchemaV11
+}
+
+func optionalJSONString(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var value string
+	return json.Unmarshal(trimmed, &value) == nil
+}
+
+// componentProblem reports manifest or component failures. Recognizing hooks
+// without executing them is not one of those failures.
+func componentProblem(path string, warnings []string) string {
+	for _, warning := range warnings {
+		if strings.Contains(warning, "hooks are recognized and are not executed") {
+			continue
+		}
+		if strings.Contains(warning, path+string(filepath.Separator)) || strings.Contains(warning, path+":") {
+			return "One or more components failed validation"
+		}
+	}
+	return ""
 }
 
 func isWithin(root, path string) bool {

@@ -4,7 +4,6 @@ package broker
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,11 +30,16 @@ const IPCVersion = 4
 const controlIPCVersion = 1
 
 type BackendStatus struct {
-	Name     string `json:"name"`
-	PID      int    `json:"pid"`
-	Clients  int    `json:"clients"`
-	Pending  int    `json:"pending"`
-	Isolated bool   `json:"isolated"`
+	Name      string `json:"name"`
+	PID       int    `json:"pid"`
+	Clients   int    `json:"clients"`
+	Pending   int    `json:"pending"`
+	Isolated  bool   `json:"isolated"`
+	ConfigID  string `json:"configId,omitempty"`
+	Started   string `json:"started,omitempty"`
+	LastError string `json:"lastError,omitempty"`
+	Protocol  string `json:"protocol,omitempty"`
+	Restarts  int    `json:"restarts,omitempty"`
 }
 
 type Status struct {
@@ -43,6 +47,7 @@ type Status struct {
 	PID      int             `json:"pid,omitempty"`
 	Root     string          `json:"root,omitempty"`
 	Backends []BackendStatus `json:"backends"`
+	Proxy    ProxySnapshot   `json:"proxy,omitempty"`
 }
 
 type server struct {
@@ -54,9 +59,26 @@ type server struct {
 	stderr         io.Writer
 	mu             sync.Mutex
 	backends       map[string]*backend
+	inflight       map[string]*startCall
+	states         map[string]startState
 	authorizations map[string]*authorizationRelay
 	lastUsed       time.Time
 	clients        int
+}
+
+type startCall struct {
+	done    chan struct{}
+	backend *backend
+	err     error
+}
+
+type startState struct {
+	failures  int
+	configID  string
+	suspended bool
+	lastError string
+	restarts  int
+	starts    int
 }
 
 func duration(value string, fallback time.Duration) time.Duration {
@@ -103,7 +125,8 @@ func Serve(ctx context.Context, root string, stderr io.Writer) error {
 	s := &server{ctx: ctx, cancel: cancel, root: cfg.Root, stderr: stderr,
 		idle:     duration(cfg.Settings.Runtime.IdleTimeout, 5*time.Minute),
 		timeout:  duration(cfg.Settings.Runtime.RequestTimeout, 5*time.Minute),
-		backends: make(map[string]*backend), lastUsed: time.Now()}
+		backends: make(map[string]*backend), inflight: make(map[string]*startCall),
+		states: make(map[string]startState), lastUsed: time.Now()}
 	defer s.close()
 	go func() {
 		<-ctx.Done()
@@ -164,6 +187,10 @@ func (s *server) handleConnection(connection net.Conn) {
 	case "stop":
 		_ = writer.Write(wire.Message{"ok": wire.Raw(true)})
 		s.cancel()
+	case "restart":
+		s.restart(writer, hello)
+	case "reload":
+		s.reload(writer, hello)
 	case "connect":
 		_ = connection.SetReadDeadline(time.Time{})
 		s.connect(connection, reader, writer, hello)
@@ -244,52 +271,273 @@ func harnessEnabled(selected []string, harness string) bool {
 }
 
 func (s *server) acquire(entry config.Server, p *peer) (*backend, error) {
-	encoded, err := json.Marshal(entry)
+	configID, err := ConfigID(entry)
 	if err != nil {
 		return nil, err
 	}
-	key := fmt.Sprintf("%s:%x", entry.Name, sha256.Sum256(encoded))
+	key := entry.Name + ":" + configID
 	if entry.Sharing == "isolated" {
 		key += fmt.Sprintf(":%d", p.id)
+	}
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("broker is shutting down; reconnect")
+	}
+	if b := s.liveBackendLocked(key); b != nil {
+		err := s.attachClientLocked(b, p)
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return b, nil
+	}
+	if call := s.inflight[key]; call != nil {
+		s.mu.Unlock()
+		return s.joinStart(call, p)
+	}
+	call := &startCall{done: make(chan struct{})}
+	if s.inflight == nil {
+		s.inflight = make(map[string]*startCall)
+	}
+	s.inflight[key] = call
+	state := s.prepareStateLocked(entry.Name, configID)
+	if state.suspended || state.failures >= startSuspendAfter {
+		err := fmt.Errorf("start %s: suspended after repeated start failures", entry.Name)
+		s.finishFlightLocked(call, key, nil, err)
+		s.mu.Unlock()
+		return nil, err
+	}
+	failures := state.failures
+	timeout := s.timeout
+	s.mu.Unlock()
+
+	if err := s.waitBeforeStart(failures); err != nil {
+		wrapped := fmt.Errorf("broker is shutting down; reconnect")
+		s.finishFlight(call, key, nil, wrapped)
+		return nil, wrapped
+	}
+	if startGate != nil {
+		if err := startGate(s.ctx, entry.Name); err != nil {
+			if s.ctx.Err() != nil {
+				wrapped := fmt.Errorf("broker is shutting down; reconnect")
+				s.finishFlight(call, key, nil, wrapped)
+				return nil, wrapped
+			}
+			return s.failStart(call, key, entry, configID, err)
+		}
+	}
+	transport, relay, err := s.startUpstream(entry)
+	if err != nil {
+		return s.failStart(call, key, entry, configID, err)
+	}
+	b := newBackend(s.ctx, entry, transport, timeout)
+	b.configID = configID
+	b.started = time.Now().UTC()
+	b.authorization = relay
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		b.close()
+		wrapped := fmt.Errorf("broker is shutting down; reconnect")
+		s.finishFlight(call, key, nil, wrapped)
+		return nil, wrapped
+	}
+	b.setRequestTimeout(s.timeout)
+	b.restarts, b.lastError = s.noteSuccessLocked(entry.Name, configID)
+	s.backends[key] = b
+	err = s.attachClientLocked(b, p)
+	s.finishFlightLocked(call, key, b, nil)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (s *server) joinStart(call *startCall, p *peer) (*backend, error) {
+	select {
+	case <-call.done:
+	case <-s.ctx.Done():
+		return nil, fmt.Errorf("broker is shutting down; reconnect")
+	}
+	if call.err != nil {
+		return nil, call.err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil {
 		return nil, fmt.Errorf("broker is shutting down; reconnect")
 	}
+	b := call.backend
+	if b == nil || b.ctx.Err() != nil {
+		return nil, fmt.Errorf("MCP backend stopped; reconnect to start a fresh process")
+	}
+	if err := s.attachClientLocked(b, p); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (s *server) liveBackendLocked(key string) *backend {
 	b := s.backends[key]
 	if b == nil || b.ctx.Err() != nil {
-		interactive := auth.InteractiveServer(entry)
-		redirect := ""
-		if interactive.OAuth != nil {
-			redirect = interactive.OAuth.RedirectURL
-		}
-		authorizationKey := auth.CredentialKey(interactive)
-		if s.authorizations == nil {
-			s.authorizations = make(map[string]*authorizationRelay)
-		}
-		relay := s.authorizations[authorizationKey]
-		if relay == nil {
-			relay = newAuthorizationRelay(redirect)
-			s.authorizations[authorizationKey] = relay
-		}
-		transport, err := upstream.StartWithOAuth(s.ctx, entry, s.stderr, auth.Options{
-			Home: s.root, AuthorizationCodeFetcher: relay.fetch,
-			AuthorizationAvailable: relay.available,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("start %s: %w", entry.Name, err)
-		}
-		b = newBackend(s.ctx, entry, transport, s.timeout)
-		b.authorization = relay
-		s.backends[key] = b
+		return nil
 	}
+	return b
+}
+
+func (s *server) attachClientLocked(b *backend, p *peer) error {
 	if err := b.attach(p); err != nil {
-		return nil, err
+		return err
 	}
 	s.clients++
 	s.lastUsed = time.Now()
-	return b, nil
+	return nil
+}
+
+func (s *server) waitBeforeStart(failures int) error {
+	delay, _ := startBackoff(failures)
+	if delay <= 0 {
+		return nil
+	}
+	if startSleeper != nil {
+		return startSleeper(s.ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+func (s *server) startUpstream(entry config.Server) (upstream.Transport, *authorizationRelay, error) {
+	interactive := auth.InteractiveServer(entry)
+	redirect := ""
+	if interactive.OAuth != nil {
+		redirect = interactive.OAuth.RedirectURL
+	}
+	authorizationKey := auth.CredentialKey(interactive)
+	s.mu.Lock()
+	if s.authorizations == nil {
+		s.authorizations = make(map[string]*authorizationRelay)
+	}
+	relay := s.authorizations[authorizationKey]
+	if relay == nil {
+		relay = newAuthorizationRelay(redirect)
+		s.authorizations[authorizationKey] = relay
+	}
+	s.mu.Unlock()
+	transport, err := upstream.StartWithOAuth(s.ctx, entry, s.stderr, auth.Options{
+		Home: s.root, AuthorizationCodeFetcher: relay.fetch,
+		AuthorizationAvailable: relay.available,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return transport, relay, nil
+}
+
+func (s *server) failStart(call *startCall, key string, entry config.Server, configID string, err error) (*backend, error) {
+	wrapped := fmt.Errorf("start %s: %w", entry.Name, err)
+	s.mu.Lock()
+	s.recordFailureLocked(entry.Name, configID, wrapped, entry)
+	s.finishFlightLocked(call, key, nil, wrapped)
+	s.mu.Unlock()
+	return nil, wrapped
+}
+
+func (s *server) finishFlight(call *startCall, key string, b *backend, err error) {
+	s.mu.Lock()
+	s.finishFlightLocked(call, key, b, err)
+	s.mu.Unlock()
+}
+
+func (s *server) finishFlightLocked(call *startCall, key string, b *backend, err error) {
+	call.backend = b
+	call.err = err
+	delete(s.inflight, key)
+	close(call.done)
+}
+
+func (s *server) prepareStateLocked(name, configID string) startState {
+	if s.states == nil {
+		s.states = make(map[string]startState)
+	}
+	state := s.states[name]
+	if state.configID != "" && state.configID != configID {
+		state.failures = 0
+		state.suspended = false
+		state.lastError = ""
+		state.configID = configID
+		s.states[name] = state
+	}
+	return state
+}
+
+func (s *server) recordFailureLocked(name, configID string, err error, server config.Server) {
+	if s.states == nil {
+		s.states = make(map[string]startState)
+	}
+	state := s.states[name]
+	if state.configID != "" && state.configID != configID {
+		state.failures = 0
+		state.suspended = false
+	}
+	state.configID = configID
+	state.failures++
+	state.lastError = shortStartError(err, server)
+	if state.failures >= startSuspendAfter {
+		state.suspended = true
+	}
+	s.states[name] = state
+}
+
+func (s *server) noteSuccessLocked(name, configID string) (int, string) {
+	if s.states == nil {
+		s.states = make(map[string]startState)
+	}
+	state := s.states[name]
+	shown := state.lastError
+	if state.configID != "" && state.configID != configID {
+		shown = ""
+	}
+	state.failures = 0
+	state.suspended = false
+	state.lastError = ""
+	state.configID = configID
+	if state.starts > 0 {
+		state.restarts++
+	}
+	state.starts++
+	s.states[name] = state
+	return state.restarts, shown
+}
+
+func (s *server) clearSuspensionLocked(name string) {
+	if s.states == nil {
+		return
+	}
+	if name == "" {
+		for key, state := range s.states {
+			state.failures = 0
+			state.suspended = false
+			state.lastError = ""
+			s.states[key] = state
+		}
+		return
+	}
+	state, ok := s.states[name]
+	if !ok {
+		return
+	}
+	state.failures = 0
+	state.suspended = false
+	state.lastError = ""
+	s.states[name] = state
 }
 
 func (s *server) release(b *backend, p *peer) {
@@ -301,17 +549,23 @@ func (s *server) release(b *backend, p *peer) {
 }
 
 func (s *server) status() Status {
-	status := Status{Running: true, PID: os.Getpid(), Root: s.root, Backends: []BackendStatus{}}
+	status := Status{Running: true, PID: os.Getpid(), Root: s.root, Backends: []BackendStatus{}, Proxy: CurrentProxy()}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, b := range s.backends {
 		if b.ctx.Err() != nil {
 			continue
 		}
+		protocol := b.protocolName()
 		b.mu.Lock()
-		status.Backends = append(status.Backends, BackendStatus{Name: b.name, PID: b.transport.PID(),
-			Clients: len(b.peers), Pending: len(b.pending), Isolated: b.isolated})
+		item := BackendStatus{Name: b.name, PID: b.transport.PID(),
+			Clients: len(b.peers), Pending: len(b.pending), Isolated: b.isolated,
+			ConfigID: b.configID, LastError: b.lastError, Protocol: protocol, Restarts: b.restarts}
+		if !b.started.IsZero() {
+			item.Started = b.started.UTC().Format(time.RFC3339)
+		}
 		b.mu.Unlock()
+		status.Backends = append(status.Backends, item)
 	}
 	sort.Slice(status.Backends, func(i, j int) bool { return status.Backends[i].Name < status.Backends[j].Name })
 	return status

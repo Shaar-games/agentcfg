@@ -59,6 +59,13 @@ func (l *loader) warn(source string, err error) {
 	l.config.Warnings = append(l.config.Warnings, source+": "+err.Error())
 }
 
+// fault records a load failure that must block destructive synchronization.
+// The same text is also a warning so existing diagnostics stay visible.
+func (l *loader) fault(source string, err error) {
+	l.warn(source, err)
+	l.config.LoadFaults = append(l.config.LoadFaults, source+": "+err.Error())
+}
+
 func (l *loader) loadCanonicalServers() error {
 	path := filepath.Join(l.agents, "mcp.json")
 	data, err := readBounded(path)

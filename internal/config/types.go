@@ -7,6 +7,27 @@ type Config struct {
 	Skills   []Skill
 	Settings Settings
 	Warnings []string
+	// LoadFaults are plugin or component loads that failed. Synchronization
+	// must not treat the resulting absence as an intentional deletion.
+	LoadFaults []string
+	// Plugins describes every discovered plugin directory, including failures.
+	Plugins []PluginSummary
+}
+
+// PluginSummary is safe to print. It records hook event names only, never
+// hook commands or other executable text.
+type PluginSummary struct {
+	Name          string
+	DisplayName   string
+	Version       string
+	Schema        string
+	Path          string
+	License       string
+	Icon          string
+	Hooks         []string
+	Unsupported   []string
+	Fault         string
+	InstalledFrom string
 }
 
 // Server is resolved before execution. Plugin paths and variables are expanded
