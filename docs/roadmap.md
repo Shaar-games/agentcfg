@@ -12,20 +12,19 @@ connue et configuration native actuelle. Les suppressions, renommages, filtres,
 secrets, changements d’arguments et collisions entre harnesses devront être
 présentés dans un plan explicite. Aucun « dernier écrivain gagne » silencieux.
 
-## Autres améliorations possibles
+## Diagnostic et exécution
 
-Un mode `doctor` pourrait comparer les chemins natifs détectés avec les
-projections attendues et signaler les entrées orphelines, permissions, binaires
-manquants et erreurs de broker sans lancer de MCP. Le `sync` actuel fournit
-déjà un **dry-run en lecture seule** ; une évolution utile serait une
-prévisualisation structurée des différences, ligne par ligne, avec
-classification des risques. Une restauration guidée depuis les sauvegardes
-existantes demanderait une validation des empreintes avant tout remplacement,
-sans effacer les modifications postérieures. Un export de diagnostics pourrait
-regrouper les résultats de validation, versions, événements et statuts en
-masquant les secrets, headers et données des serveurs.
+`agentcfg doctor` compare la configuration chargée, les plugins, le plan de
+synchronisation et l'état du broker sans lancer de MCP. `agentcfg doctor network`
+est le seul contrôle qui ouvre une connexion. `agentcfg export --redacted`
+masque les secrets. `agentcfg restart` et `agentcfg reload` parlent à un broker
+déjà démarré. `reload --changed` ne ferme que les processus dont l'identité de
+configuration a changé. `agentcfg logs` lit le journal existant.
 
-Ces possibilités sont **proposées, pas implémentées** dans la version actuelle.
+Restent différés : une prévisualisation structurée des différences, ligne par
+ligne, avec classification des risques, et une restauration guidée depuis les
+sauvegardes qui validerait les empreintes avant tout remplacement. Le `sync`
+actuel reste un dry-run tant que `--apply` n'est pas demandé.
 
 Tests de conformité approfondis du MCP 2026-07-28 (MRTR, tâches,
 subscriptions, fournisseurs réels) ; stockage natif OAuth Keychain macOS et

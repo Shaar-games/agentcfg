@@ -13,7 +13,8 @@ var Shells = []string{"bash", "zsh", "fish", "powershell", "pwsh"}
 var Commands = []string{
 	"help", "version", "config", "init", "restore", "harness", "harnesses",
 	"skill", "skills", "mcp", "mcps", "completion", "list", "validate",
-	"sync", "connect", "auth", "update", "status", "stop", "daemon",
+	"sync", "explain", "duplicates", "doctor", "plugin", "export", "connect", "auth", "update",
+	"status", "stop", "daemon", "test", "restart", "reload", "logs",
 }
 
 var options = map[string][]string{
@@ -28,7 +29,16 @@ var options = map[string][]string{
 	"status":     {"--plain", "--json", "--help"},
 	"list":       {"--plain", "--help"},
 	"validate":   {"--plain", "--help"},
-	"sync":       {"--apply", "--dry-run", "--yes", "--skill-mode", "--binary", "--plain", "--help"},
+	"sync":       {"--apply", "--dry-run", "--yes", "--skill-mode", "--binary", "--plain", "--only", "--plugin", "--skill", "--server", "--harness", "--help"},
+	"explain":    {"skill", "mcp", "--harness"},
+	"duplicates": {"--skills", "--mcp"},
+	"test":       {"--all"},
+	"doctor":     {"network", "--server", "--harness", "--json", "--report", "--help"},
+	"plugin":     {"install", "link", "list", "inspect", "update", "uninstall", "--ref"},
+	"export":     {"--redacted", "--help"},
+	"restart":    {"--help"},
+	"reload":     {"--changed", "--help"},
+	"logs":       {"--server", "--follow", "--errors", "--since", "--help"},
 	"stop":       {"--yes", "--plain", "--help"},
 	"connect":    {"--server", "--harness", "--auto-auth", "--auto-auth=false", "--help"},
 	"auth":       {"login", "status", "logout"},
@@ -38,7 +48,7 @@ var options = map[string][]string{
 }
 
 // Shared argument groups keep every shell in step when commands are added.
-var parameterGroups = []string{"init", "restore", "harness|harnesses", "skill|skills", "mcp|mcps", "status", "list", "validate", "sync", "stop", "connect", "auth", "completion", "update", "config"}
+var parameterGroups = []string{"init", "restore", "harness|harnesses", "skill|skills", "mcp|mcps", "status", "list", "validate", "sync", "explain", "duplicates", "doctor", "plugin", "export", "test", "restart", "reload", "logs", "stop", "connect", "auth", "completion", "update", "config"}
 
 func Generate(shell string, out io.Writer) error {
 	var body string

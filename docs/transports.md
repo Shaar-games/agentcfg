@@ -80,6 +80,9 @@ physical newlines, invalid UTF-8, oversized input and an unterminated final line
 fail the read. Earlier valid lines remain readable before that error. Child
 stderr stays separate from protocol stdout. Delimiter scanning visits each
 received byte once, including when large messages arrive in small pipe reads.
+When stdout closes unexpectedly or fails to deliver a JSON-RPC frame, the
+broker log identifies the server, launcher filename and PID. The diagnostic
+excludes message contents, command arguments and environment values.
 
 ### Windows batch wrappers
 

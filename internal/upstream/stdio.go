@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,19 +23,33 @@ type childProcess interface {
 	stop() error
 }
 
+type stdioDiagnostics struct {
+	mu     sync.Mutex
+	writer io.Writer
+}
+
+func (d *stdioDiagnostics) Write(data []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.writer.Write(data)
+}
+
 type stdioTransport struct {
-	process    childProcess
-	input      *os.File
-	output     *os.File
-	errors     *os.File
-	ctx        context.Context
-	connection mcp.Connection
-	readErr    error // Read is single-consumer; SDK's EOF/error channel is not replayed.
-	cancel     context.CancelFunc
-	done       chan struct{}
-	logsDone   chan struct{}
-	closeOnce  sync.Once
-	closeErr   error
+	process     childProcess
+	input       *os.File
+	output      *os.File
+	errors      *os.File
+	ctx         context.Context
+	connection  mcp.Connection
+	readErr     error // Read is single-consumer; SDK's EOF/error channel is not replayed.
+	diagnostics *stdioDiagnostics
+	name        string
+	launcher    string
+	cancel      context.CancelFunc
+	done        chan struct{}
+	logsDone    chan struct{}
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 func startStdio(parent context.Context, s config.Server, stderr io.Writer) (Transport, error) {
@@ -122,15 +137,16 @@ func startStdio(parent context.Context, s config.Server, stderr io.Writer) (Tran
 		_ = process.wait()
 		return nil, fmt.Errorf("connect SDK stdio transport: %w", err)
 	}
-	t := &stdioTransport{process: process, input: input, output: output, errors: logs,
-		ctx: ctx, connection: connection, cancel: cancel,
-		done: make(chan struct{}), logsDone: make(chan struct{})}
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	t := &stdioTransport{process: process, input: input, output: output, errors: logs,
+		ctx: ctx, connection: connection, cancel: cancel,
+		diagnostics: &stdioDiagnostics{writer: stderr}, name: s.Name, launcher: filepath.Base(command),
+		done: make(chan struct{}), logsDone: make(chan struct{})}
 	go func() {
 		defer close(t.logsDone)
-		_, _ = io.Copy(stderr, logs)
+		_, _ = io.Copy(t.diagnostics, logs)
 	}()
 	go func() {
 		_ = process.wait()
@@ -183,15 +199,29 @@ func (t *stdioTransport) Read() (wire.Message, error) {
 		return nil, t.readErr
 	}
 	message, err := t.connection.Read(t.ctx)
-	if err != nil {
-		if t.ctx.Err() != nil || err == io.EOF {
-			t.readErr = io.EOF
-		} else {
-			t.readErr = fmt.Errorf("read MCP stdio through SDK (maximum 32 MiB): %w", err)
+	if err == nil {
+		result, err := encodeSDKMessage(message)
+		if err != nil && t.ctx.Err() == nil {
+			t.logReadFailure("unsupported JSON-RPC message on stdout")
 		}
-		return nil, t.readErr
+		return result, err
 	}
-	return encodeSDKMessage(message)
+	switch {
+	case t.ctx.Err() != nil:
+		t.readErr = io.EOF
+	case errors.Is(err, io.EOF):
+		t.readErr = io.EOF
+		t.logReadFailure("stdout closed")
+	default:
+		t.readErr = fmt.Errorf("read MCP stdio through SDK (maximum 32 MiB): %w", err)
+		t.logReadFailure("could not read a JSON-RPC frame from stdout")
+	}
+	return nil, t.readErr
+}
+
+func (t *stdioTransport) logReadFailure(reason string) {
+	// SDK errors may include response data. Keep additional diagnostics fixed.
+	_, _ = fmt.Fprintf(t.diagnostics, "agentcfg: MCP %q: %s (launcher %q, PID %d)\n", t.name, reason, t.launcher, t.PID())
 }
 
 func (t *stdioTransport) Write(message wire.Message) error {

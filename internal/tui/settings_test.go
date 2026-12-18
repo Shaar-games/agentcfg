@@ -291,6 +291,52 @@ func TestPluginDiscoveryIncludesEmptyPluginAndInvalidManifest(t *testing.T) {
 	}
 }
 
+func TestPluginDiscoveryAcceptsV11Manifest(t *testing.T) {
+	root := settingsFixture(t)
+	plugin := filepath.Join(root, ".agentcfg", "plugins", "demo")
+	if err := os.MkdirAll(filepath.Join(plugin, "assets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugin, "assets", "icon.png"), []byte("not-decoded"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	data := `{
+		"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+		"name":"demo",
+		"displayName":"Demo",
+		"description":"Demo plugin",
+		"license":"MIT",
+		"hooks":{"SessionStart":[{"command":"do-not-run"}]}
+	}`
+	if err := os.WriteFile(filepath.Join(plugin, "plugin.json"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugins := discoverPlugins(root, cfg)
+	if len(plugins) != 1 || !plugins[0].Valid || plugins[0].Name != "demo" || plugins[0].Description != "Demo plugin" {
+		t.Fatalf("v1.1 plugin incorrectly reported: %+v", plugins)
+	}
+	if len(cfg.Plugins) != 1 || cfg.Plugins[0].DisplayName != "Demo" || cfg.Plugins[0].Icon != "assets/icon.png" || cfg.Plugins[0].License != "MIT" {
+		t.Fatalf("loaded summary: %+v", cfg.Plugins)
+	}
+
+	bad := `{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"demo","displayName":1}`
+	if err := os.WriteFile(filepath.Join(plugin, "plugin.json"), []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = config.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugins = discoverPlugins(root, cfg)
+	if len(plugins) != 1 || plugins[0].Valid {
+		t.Fatalf("non-string displayName accepted: %+v", plugins)
+	}
+}
+
 func TestSettingsNoOpDoesNotCreateFiles(t *testing.T) {
 	t.Run("pristine home", func(t *testing.T) {
 		root := t.TempDir()

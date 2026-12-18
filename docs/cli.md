@@ -202,6 +202,81 @@ contact a provider. An ordinary access-denied response remains distinct from a
 request for login or additional scopes. Tokens and provider callback URLs are
 not included in these status fields.
 
+## Provenance, duplicates and MCP checks
+
+These commands only read canonical configuration. They do not start the broker,
+edit native harness files, or contact the network. `test` can start a configured
+stdio process and always closes it; streamable HTTP servers are reported and
+left uncontacted.
+
+```sh
+agentcfg explain skill swarm
+agentcfg explain mcp context-mode --harness opencode
+agentcfg duplicates
+agentcfg duplicates --skills
+agentcfg duplicates --mcp
+agentcfg test chrome-devtools
+agentcfg test --all
+```
+
+`explain` prints the canonical or plugin source, the plugin version when the
+manifest loaded, and whether each enabled harness receives the item. Environment
+values, headers and OAuth material are omitted. `duplicates` recommends a
+single source, prints a bounded diff when same-named skills differ, and never
+deletes a file. `--apply` is rejected. `test` reports configuration, executable,
+startup, transport, local authentication, initialization, `tools/list` and
+cleanup separately. A login requirement is a finding, not a failed process by
+itself. The child process is closed after every server, including when a step
+fails.
+
+## Diagnosis, plugins, and selective sync
+
+`agentcfg doctor` reads local configuration, plugin manifests, the sync plan,
+broker status, and stored authentication. It does not modify configuration and
+does not contact the network. `agentcfg doctor network` is the explicit network
+check. `agentcfg doctor --report` and `agentcfg export --redacted` mask tokens,
+passwords, API keys, authorization headers, and URL userinfo.
+
+```sh
+agentcfg doctor
+agentcfg doctor --server chrome-devtools
+agentcfg doctor --json
+agentcfg doctor network --server infinite
+agentcfg export --redacted
+```
+
+`agentcfg plugin` installs from a Git URL, links a local directory, and records
+provenance in `~/.agentcfg/plugin-sources.json`. A failed update returns the
+plugin to the last commit whose manifest still loads. Uninstall removes the
+managed checkout or link, not the external directory that was linked, and does
+not run sync. Plugin hooks are never executed.
+
+```sh
+agentcfg plugin install https://github.com/example/plugin.git --ref v1.2.3
+agentcfg plugin link .
+agentcfg plugin list
+agentcfg plugin inspect mdw-team-kit
+agentcfg plugin update mdw-team-kit
+agentcfg plugin uninstall mdw-team-kit
+```
+
+`sync --only`, `--plugin`, `--skill`, `--server`, and `--harness` leave every
+unselected owned entry in place, including its ownership record. A plugin that
+fails to load does not cause managed skills or MCP entries to be removed.
+
+```sh
+agentcfg sync --only mcp
+agentcfg sync --only skills
+agentcfg sync --plugin mdw-team-kit
+agentcfg sync --server chrome-devtools
+```
+
+`agentcfg restart <server>` and `agentcfg reload` talk to a broker that is
+already running. They do not start one. `reload --changed` restarts only
+processes whose configuration identity changed. `agentcfg logs` reads the
+broker log without starting a broker. `--follow` waits until the command is
+interrupted. `--since` accepts a Go duration such as `1h`.
+
 ## Shell completion
 
 `agentcfg completion <shell>` prints a completion script for Bash, Zsh, Fish,

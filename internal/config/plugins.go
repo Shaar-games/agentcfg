@@ -8,6 +8,14 @@ import (
 	"strings"
 )
 
+// pluginSchema (load.go) is the Agent Plugins 1.0.0 manifest URL.
+// pluginSchemaV11 is accepted beside it. Schemas are never fetched.
+const pluginSchemaV11 = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
+
+func acceptedPluginSchema(schema string) bool {
+	return schema == pluginSchema || schema == pluginSchemaV11
+}
+
 func (l *loader) loadPlugins() {
 	path := filepath.Join(l.agents, "plugins")
 	entries, err := os.ReadDir(path)
@@ -24,68 +32,80 @@ func (l *loader) loadPlugins() {
 		root, err := resolveExisting(candidate)
 		if err != nil {
 			l.warn(candidate, err)
+			if entry.IsDir() {
+				l.config.Plugins = append(l.config.Plugins, PluginSummary{Path: candidate, Fault: err.Error()})
+			}
 			continue
 		}
 		info, err := os.Stat(root)
 		if err != nil {
 			l.warn(candidate, err)
+			if entry.IsDir() {
+				l.config.Plugins = append(l.config.Plugins, PluginSummary{Path: root, Fault: err.Error()})
+			}
 			continue
 		}
 		if !info.IsDir() {
 			continue
 		}
-		name, err := l.loadManifest(root)
+		summary, err := l.loadManifest(root)
 		if err != nil {
+			summary.Path = root
+			summary.Fault = err.Error()
+			l.config.Plugins = append(l.config.Plugins, summary)
+			l.fault(candidate, err)
+			continue
+		}
+		if previous, exists := names[summary.Name]; exists {
+			err = fmt.Errorf("duplicate plugin name %q; keeping %s (directory order)", summary.Name, previous)
+			summary.Fault = err.Error()
+			l.config.Plugins = append(l.config.Plugins, summary)
 			l.warn(candidate, err)
 			continue
 		}
-		if previous, exists := names[name]; exists {
-			l.warn(candidate, fmt.Errorf("duplicate plugin name %q; keeping %s (directory order)", name, previous))
-			continue
-		}
-		names[name] = candidate
+		names[summary.Name] = candidate
+		l.config.Plugins = append(l.config.Plugins, summary)
 		l.pluginRoots = append(l.pluginRoots, root)
-		l.loadPluginServers(root, name)
-		l.loadSkills(filepath.Join(candidate, "skills"), name, candidate, false)
+		l.loadPluginServers(root, summary.Name)
+		l.loadSkills(filepath.Join(candidate, "skills"), summary.Name, candidate, false)
 	}
 }
 
-func (l *loader) loadManifest(root string) (string, error) {
+func (l *loader) loadManifest(root string) (PluginSummary, error) {
+	summary := PluginSummary{Path: root}
 	path, err := linkedReadPath(root, filepath.Join(root, "plugin.json"), false)
 	if err != nil {
-		return "", fmt.Errorf("plugin.json: %w", err)
+		return summary, fmt.Errorf("plugin.json: %w", err)
 	}
 	data, err := readBounded(path)
 	if err != nil {
-		return "", fmt.Errorf("plugin.json: %w", err)
+		return summary, fmt.Errorf("plugin.json: %w", err)
 	}
 	fields, err := object(data)
 	if err != nil {
-		return "", fmt.Errorf("plugin.json: %w", err)
+		return summary, fmt.Errorf("plugin.json: %w", err)
 	}
 	schema, err := stringField(fields, "$schema", true)
 	if err != nil {
-		return "", err
+		return summary, err
 	}
-	if schema != pluginSchema {
-		return "", fmt.Errorf("unsupported plugin $schema %q; expected %s", schema, pluginSchema)
+	summary.Schema = schema
+	if !acceptedPluginSchema(schema) {
+		return summary, fmt.Errorf("unsupported plugin $schema %q; expected %s or %s", schema, pluginSchema, pluginSchemaV11)
 	}
 	name, err := stringField(fields, "name", true)
 	if err != nil {
-		return "", err
+		return summary, err
 	}
+	summary.Name = name
 	if !validPluginName(name) {
-		return "", fmt.Errorf("plugin name must be 1-64 lowercase ASCII letters, numbers, dots or hyphens; alphanumeric ends; no -- or ..")
+		return summary, fmt.Errorf("plugin name must be 1-64 lowercase ASCII letters, numbers, dots or hyphens; alphanumeric ends; no -- or ..")
 	}
 	if err = validateManifestMetadata(fields); err != nil {
-		return "", err
+		return summary, err
 	}
-	known := map[string]bool{"$schema": true, "name": true, "version": true, "description": true,
-		"author": true, "homepage": true, "repository": true, "license": true, "keywords": true, "extensions": true}
-	for _, key := range sortedKeys(fields) {
-		if !known[key] {
-			l.warn(path, fmt.Errorf("unknown manifest field %q ignored; use extensions for client-owned data", key))
-		}
+	if err = l.applyManifestDetails(&summary, root, path, fields); err != nil {
+		return summary, err
 	}
 	if raw, exists := fields["extensions"]; exists {
 		var extensions map[string]json.RawMessage
@@ -95,7 +115,7 @@ func (l *loader) loadManifest(root string) (string, error) {
 		// No extension namespace is implemented. Its values are deliberately
 		// not validated and cannot replace portable component locations.
 	}
-	return name, nil
+	return summary, nil
 }
 
 func validPluginName(name string) bool {
@@ -115,7 +135,7 @@ func validPluginName(name string) bool {
 }
 
 func validateManifestMetadata(fields map[string]json.RawMessage) error {
-	for _, key := range []string{"version", "description", "homepage", "repository", "license"} {
+	for _, key := range []string{"version", "displayName", "description", "homepage", "repository", "license"} {
 		if _, err := stringField(fields, key, false); err != nil {
 			return err
 		}

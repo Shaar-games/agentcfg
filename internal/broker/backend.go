@@ -37,10 +37,14 @@ type backend struct {
 	transport     upstream.Transport
 	ctx           context.Context
 	cancel        context.CancelFunc
-	timeout       time.Duration
+	timeoutNS     atomic.Int64
 	closeOnce     sync.Once
 	cancellations chan wire.Message
 	authorization *authorizationRelay
+	configID      string
+	started       time.Time
+	restarts      int
+	lastError     string
 
 	mu       sync.Mutex
 	peers    map[*peer]bool
@@ -57,15 +61,42 @@ func newBackend(ctx context.Context, server config.Server, transport upstream.Tr
 	ctx, cancel := context.WithCancel(ctx)
 	b := &backend{
 		name: server.Name, isolated: server.Sharing == "isolated", transport: transport,
-		ctx: ctx, cancel: cancel, timeout: timeout,
+		ctx: ctx, cancel: cancel,
 		peers: make(map[*peer]bool), pending: make(map[string]*pending),
 		progress: make(map[string]*pending), lastUsed: time.Now(),
 		cancellations: make(chan wire.Message, maxPendingRequests),
 	}
+	b.setRequestTimeout(timeout)
 	go b.readLoop()
 	go b.expiryLoop()
 	go b.cancellationLoop()
 	return b
+}
+
+func (b *backend) requestTimeout() time.Duration {
+	return time.Duration(b.timeoutNS.Load())
+}
+
+func (b *backend) setRequestTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		b.timeoutNS.Store(int64(timeout))
+	}
+}
+
+func (b *backend) protocolName() string {
+	// Status must not wait out an initialize that holds initMu across authorization.
+	if !b.initMu.TryLock() {
+		return ""
+	}
+	defer b.initMu.Unlock()
+	switch b.protocolEra {
+	case 1:
+		return "legacy"
+	case 2:
+		return "2026"
+	default:
+		return ""
+	}
 }
 
 func (b *backend) attach(p *peer) error {
@@ -281,13 +312,13 @@ func (b *backend) discover(p *peer, message wire.Message) {
 		// A real upstream result has already removed its pending request.
 		defer cancellable.CancelRequest(request.upstreamID)
 	}
-	limit := b.timeout
+	limit := b.requestTimeout()
 	if limit > 5*time.Second {
 		limit = 5 * time.Second
 	}
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
-	deadline := time.Now().Add(b.timeout)
+	deadline := time.Now().Add(b.requestTimeout())
 	extended := false
 	var response wire.Message
 waiting:
@@ -407,7 +438,7 @@ func hasTaskRequest(message wire.Message) bool {
 func (b *backend) forward(owner *peer, message wire.Message, reply chan wire.Message) (*pending, error) {
 	request := &pending{owner: owner, originalID: append(json.RawMessage(nil), message.ID()...),
 		upstreamID: wire.Raw(fmt.Sprintf("agentcfg-%d", nextRequest.Add(1))),
-		deadline:   time.Now().Add(b.timeout), reply: reply, initialize: message.Method() == "initialize"}
+		deadline:   time.Now().Add(b.requestTimeout()), reply: reply, initialize: message.Method() == "initialize"}
 	forwarded := message.Clone()
 	forwarded["id"] = request.upstreamID
 	remapProgress(forwarded, request)

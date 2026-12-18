@@ -150,9 +150,34 @@ func instructionsContent(original []byte) ([]byte, []string, error) {
 	return rewritten.Bytes(), harnesses, nil
 }
 
+func instructionTargets(home string) map[string]string {
+	return map[string]string{
+		"claude-code": filepath.Join(home, ".claude", "CLAUDE.md"),
+		"codex":       filepath.Join(home, ".codex", "AGENTS.md"),
+		"opencode":    filepath.Join(home, ".config", "opencode", "AGENTS.md"),
+	}
+}
+
+func (p *Plan) retainInstructions(home string, old manifest) error {
+	known := map[string]bool{}
+	for _, path := range instructionTargets(home) {
+		known[path] = true
+	}
+	for path, hash := range old.Instructions {
+		if !known[path] {
+			return fmt.Errorf("unexpected managed global instruction path %s", path)
+		}
+		p.state.Instructions[path] = hash
+	}
+	return nil
+}
+
 func (p *Plan) planInstructions(c *config.Config, opts Options, selected map[string]bool, old manifest) error {
 	if opts.Scope != "user" {
 		return nil
+	}
+	if !p.selection.instructions {
+		return p.retainInstructions(opts.Home, old)
 	}
 	source := filepath.Join(c.Root, ".agentcfg", "AGENTS.md")
 	if err := ensureNoSymlinkParents(c.Root, source); err != nil {
@@ -177,11 +202,7 @@ func (p *Plan) planInstructions(c *config.Config, opts Options, selected map[str
 			return err
 		}
 	}
-	destinations := map[string]string{
-		"claude-code": filepath.Join(opts.Home, ".claude", "CLAUDE.md"),
-		"codex":       filepath.Join(opts.Home, ".codex", "AGENTS.md"),
-		"opencode":    filepath.Join(opts.Home, ".config", "opencode", "AGENTS.md"),
-	}
+	destinations := instructionTargets(opts.Home)
 	paths := map[string]bool{}
 	for _, path := range destinations {
 		paths[path] = true
@@ -193,6 +214,12 @@ func (p *Plan) planInstructions(c *config.Config, opts Options, selected map[str
 	}
 	for harness, path := range destinations {
 		previous := old.Instructions[path]
+		if !p.selection.allowsHarness(harness) {
+			if previous != "" {
+				p.state.Instructions[path] = previous
+			}
+			continue
+		}
 		want := exists && selected[harness] && config.Allows(filter, harness)
 		if !want && previous == "" {
 			// A never-managed instruction target is outside this sync's write
@@ -211,6 +238,10 @@ func (p *Plan) planInstructions(c *config.Config, opts Options, selected map[str
 		}
 		if !want {
 			if previous != "" {
+				if p.blockManagedRemoval() {
+					p.state.Instructions[path] = previous
+					continue
+				}
 				p.Changes = append(p.Changes, Change{Path: path, Action: "remove managed global instructions", before: original, exists: present, remove: true, source: source, sourceExists: exists, sourceHash: rawDigest(contents)})
 			}
 			continue

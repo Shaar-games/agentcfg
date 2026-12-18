@@ -101,8 +101,17 @@ func treeFingerprint(path string) (string, error) {
 }
 
 func (p *Plan) planSkills(t target, c *config.Config, selected bool, mode string, old manifest) error {
+	if !p.selection.skills || !p.selection.allowsHarness(t.name) {
+		if p.selection.skills {
+			p.retainSkillsUnder(t.skills, old)
+		}
+		return nil
+	}
 	desired := map[string]config.Skill{}
 	for _, skill := range c.Skills {
+		if !p.selection.allowsSkill(skill.Name, skill.Path) {
+			continue
+		}
 		destination := filepath.Join(t.skills, filepath.Base(skill.Path))
 		if filepath.Clean(destination) == filepath.Clean(skill.Path) {
 			if selected && !config.Allows(skill.Harnesses, t.name) {
@@ -148,6 +157,10 @@ func (p *Plan) planSkills(t target, c *config.Config, selected bool, mode string
 	sort.Strings(ordered)
 	for _, destination := range ordered {
 		if desired[destination].Path == "" && p.adoption != nil && p.adoption.skills[destination].CanonicalName != "" {
+			if p.keepManagedSkill(old.Skills[destination].Source, destination, old.Skills[destination]) {
+				p.state.Skills[destination] = old.Skills[destination]
+				continue
+			}
 			if err := p.planImportedSkillRemoval(destination, c); err != nil {
 				return err
 			}
@@ -194,6 +207,10 @@ func (p *Plan) planSkill(destination string, skill config.Skill, wanted bool, mo
 		return fmt.Errorf("managed skill was modified or removed manually: %s", destination)
 	}
 	if !wanted {
+		if p.keepManagedSkill(previous.Source, destination, previous) {
+			p.state.Skills[destination] = previous
+			return nil
+		}
 		p.Changes = append(p.Changes, Change{Path: destination, Action: "remove managed skill", exists: exists,
 			skill: &skillChange{beforeHash: current, remove: true}})
 		return nil
