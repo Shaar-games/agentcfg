@@ -15,11 +15,13 @@ présentés dans un plan explicite. Aucun « dernier écrivain gagne » silencie
 ## Diagnostic et exécution
 
 `agentcfg doctor` compare la configuration chargée, les plugins, le plan de
-synchronisation et l'état du broker sans lancer de MCP. `agentcfg doctor network`
-est le seul contrôle qui ouvre une connexion. `agentcfg export --redacted`
+synchronisation et l'état du broker sans lancer de MCP. Seul l'ajout de
+`--server` à `doctor network` déclenche une requête HTTP. La commande
+`test --network` permet un essai du protocole HTTP. `agentcfg export --redacted`
 masque les secrets. `agentcfg restart` et `agentcfg reload` parlent à un broker
 déjà démarré. `reload --changed` ne ferme que les processus dont l'identité de
-configuration a changé. `agentcfg logs` lit le journal existant.
+configuration a changé. `agentcfg logs` lit les 512 derniers événements du
+broker en mémoire.
 
 Restent différés : une prévisualisation structurée des différences, ligne par
 ligne, avec classification des risques, et une restauration guidée depuis les

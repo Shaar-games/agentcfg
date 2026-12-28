@@ -163,7 +163,7 @@ func ensure(ctx context.Context, root string) (net.Conn, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("broker did not become ready; inspect %s: %w", filepath.Join(endpoint.Directory, "broker.log"), ctx.Err())
+			return nil, fmt.Errorf("broker did not become ready; inspect %s: %w", brokerLog(endpoint), ctx.Err())
 		case <-ticker.C:
 			if connection, err := ipc.Dial(ctx, endpoint); err == nil {
 				return connection, nil
@@ -227,7 +227,7 @@ func ConnectWithOptions(ctx context.Context, root, name, harness string, input i
 		return err
 	}
 	entry, ok := cfg.Servers[name]
-	if !ok || !config.Allows(entry.Harnesses, harness) || !harnessEnabled(cfg.Settings.Harnesses, harness) {
+	if !ok || !config.Allows(entry.Harnesses, harness) || !config.HarnessEnabled(cfg.Settings.Harnesses, harness) {
 		return fmt.Errorf("unknown MCP server or excluded harness: %s", name)
 	}
 	startup, cancel := context.WithTimeout(ctx, 15*time.Second)

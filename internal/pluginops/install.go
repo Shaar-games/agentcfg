@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"agentcfg/internal/pathutil"
+	"agentcfg/internal/config"
 )
 
 func installGit(ctx context.Context, root string, args []string, stdout io.Writer) error {
@@ -57,23 +57,15 @@ func installGit(ctx context.Context, root string, args []string, stdout io.Write
 			return err
 		}
 	}
-	folder := "candidate"
-	if name, peekErr := peekPluginName(cloneDir); peekErr == nil {
-		folder = name
-		if err := ensureNew(root, name); err != nil {
-			return err
-		}
-	}
-	staged := filepath.Join(work, "stage", ".agentcfg", "plugins", folder)
-	if err := moveDir(cloneDir, staged); err != nil {
+	manifest, err := config.CheckPlugin(root, cloneDir)
+	if err != nil {
 		return err
 	}
-	// Place the clone where config.Load discovers plugins, and publish only
-	// after that load accepts the manifest.
-	if err := loadProblems(filepath.Join(work, "stage"), folder); err != nil {
+	folder := manifest.Name
+	if err := ensureNew(root, folder); err != nil {
 		return err
 	}
-	commit, err := git.head(ctx, staged)
+	commit, err := git.head(ctx, cloneDir)
 	if err != nil {
 		return err
 	}
@@ -81,7 +73,7 @@ func installGit(ctx context.Context, root string, args []string, stdout io.Write
 	if err != nil {
 		return err
 	}
-	if err := moveDir(staged, final); err != nil {
+	if err := moveDir(cloneDir, final); err != nil {
 		return err
 	}
 	rec := record{
@@ -96,8 +88,10 @@ func installGit(ctx context.Context, root string, args []string, stdout io.Write
 		_ = removeClone(final)
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "installed %s %s\n", folder, commit)
-	return err
+	if _, err = fmt.Fprintf(stdout, "installed %s %s\n", folder, commit); err != nil {
+		return err
+	}
+	return suggestMigration(root, folder, stdout)
 }
 
 func parseInstall(args []string) (remote, ref string, err error) {
@@ -156,37 +150,14 @@ func linkPlugin(ctx context.Context, root string, args []string, stdout io.Write
 	if err != nil || !info.IsDir() {
 		return errors.New("link path must be an existing directory")
 	}
-	manifestPath := filepath.Join(target, "plugin.json")
-	manifestInfo, err := os.Stat(manifestPath)
-	if err != nil || !manifestInfo.Mode().IsRegular() {
-		return errors.New("link path must contain plugin.json")
-	}
-	name, err := peekPluginName(target)
+	manifest, err := config.CheckPlugin(root, target)
 	if err != nil {
 		return err
 	}
+	name := manifest.Name
 	if err := ensureNew(root, name); err != nil {
 		return err
 	}
-	base := filepath.Join(root, ".agentcfg")
-	if err := os.MkdirAll(base, 0o755); err != nil {
-		return err
-	}
-	work, err := os.MkdirTemp(base, "plugin-work-")
-	if err != nil {
-		return err
-	}
-	defer removeWork(root, work)
-	stageRoot := filepath.Join(work, "stage")
-	stageLink := filepath.Join(stageRoot, ".agentcfg", "plugins", name)
-	defer func() { _ = os.Remove(stageLink) }()
-	if err := createDirLink(ctx, stageLink, target); err != nil {
-		return err
-	}
-	if err := loadProblems(stageRoot, name); err != nil {
-		return err
-	}
-	_ = os.Remove(stageLink)
 	final, err := pluginDest(root, name)
 	if err != nil {
 		return err
@@ -204,11 +175,24 @@ func linkPlugin(ctx context.Context, root string, args []string, stdout io.Write
 		_ = removeLink(final)
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "linked %s\n", name)
-	return err
+	if _, err = fmt.Fprintf(stdout, "linked %s\n", name); err != nil {
+		return err
+	}
+	return suggestMigration(root, name, stdout)
 }
 
-func updatePlugin(ctx context.Context, root, name string, stdout, stderr io.Writer) error {
+func checkUpdate(root, dir, name string) error {
+	manifest, err := config.CheckPlugin(root, dir)
+	if err != nil {
+		return err
+	}
+	if manifest.Name != name {
+		return fmt.Errorf("plugin name changed from %q to %q", name, manifest.Name)
+	}
+	return nil
+}
+
+func updatePlugin(ctx context.Context, root, name string, stdout io.Writer) error {
 	doc, err := loadProvenance(root)
 	if err != nil {
 		return err
@@ -221,16 +205,11 @@ func updatePlugin(ctx context.Context, root, name string, stdout, stderr io.Writ
 	if err != nil {
 		return err
 	}
-	info, err := os.Lstat(dest)
-	if err != nil {
-		return err
-	}
 	if rec.Kind == kindLink {
-		if !pathutil.IsRedirected(info) {
-			return fmt.Errorf("link install %s is not a link", name)
+		if err := checkLink(dest, rec.Path); err != nil {
+			return err
 		}
-		// The external directory is not modified. Load reports a manifest fault.
-		if err := loadProblems(root, name); err != nil {
+		if err := checkUpdate(root, dest, name); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "updated %s\n", name)
@@ -238,9 +217,6 @@ func updatePlugin(ctx context.Context, root, name string, stdout, stderr io.Writ
 	}
 	if rec.Kind != kindGit {
 		return fmt.Errorf("plugin %q has unknown kind %q", name, rec.Kind)
-	}
-	if pathutil.IsRedirected(info) {
-		return fmt.Errorf("git install %s is a link; refusing to update", name)
 	}
 	if err := validateRef(rec.Ref); err != nil {
 		return err
@@ -255,8 +231,7 @@ func updatePlugin(ctx context.Context, root, name string, stdout, stderr io.Writ
 	}
 	defer removeWork(root, hooks)
 	git := gitCLI{hooks: hooks}
-	prev, err := git.head(ctx, dest)
-	if err != nil {
+	if err := git.checkManaged(ctx, dest, rec); err != nil {
 		return err
 	}
 	if err := git.fetch(ctx, dest); err != nil {
@@ -269,39 +244,32 @@ func updatePlugin(ctx context.Context, root, name string, stdout, stderr io.Writ
 		commit, err = git.resolveOrFetch(ctx, dest, rec.Ref)
 	}
 	if err != nil {
-		return rollbackIfMoved(ctx, git, dest, prev, name, stderr, err)
+		return err
 	}
-	if commit != prev {
+	if commit == rec.Commit {
+		if err := checkUpdate(root, dest, name); err != nil {
+			return err
+		}
+	} else {
+		// A running harness can see the active directory throughout validation.
+		stage := filepath.Join(hooks, "candidate")
+		if _, err := git.run(ctx, dest, "worktree", "add", "--detach", stage, commit); err != nil {
+			return err
+		}
+		validationErr := checkUpdate(root, stage, name)
+		_, cleanupErr := git.run(context.WithoutCancel(ctx), dest, "worktree", "remove", stage)
+		if err := errors.Join(validationErr, cleanupErr); err != nil {
+			return err
+		}
 		if err := git.checkout(ctx, dest, commit); err != nil {
-			return rollbackIfMoved(ctx, git, dest, prev, name, stderr, err)
+			return err
 		}
-	}
-	if err := loadProblems(root, name); err != nil {
-		return rollbackIfMoved(ctx, git, dest, prev, name, stderr, err)
-	}
-	head, err := git.head(ctx, dest)
-	if err != nil {
-		return rollbackIfMoved(ctx, git, dest, prev, name, stderr, err)
-	}
-	if rec.Commit != head {
-		rec.Commit = head
+		prev := rec.Commit
+		rec.Commit = commit
 		if err := upsertProvenance(root, rec); err != nil {
-			return rollbackIfMoved(ctx, git, dest, prev, name, stderr, err)
+			return errors.Join(err, git.checkout(context.WithoutCancel(ctx), dest, prev))
 		}
 	}
-	_, err = fmt.Fprintf(stdout, "updated %s %s\n", name, head)
+	_, err = fmt.Fprintf(stdout, "updated %s %s\n", name, commit)
 	return err
-}
-
-func rollbackIfMoved(ctx context.Context, git gitCLI, dir, prev, name string, stderr io.Writer, cause error) error {
-	head, err := git.head(ctx, dir)
-	if err == nil && head == prev {
-		return cause
-	}
-	if err := git.reset(ctx, dir, prev); err != nil {
-		fmt.Fprintf(stderr, "rollback failed for %s\n", name)
-		return fmt.Errorf("%w; git reset --hard %s failed: %v", cause, prev, err)
-	}
-	fmt.Fprintf(stderr, "rolled back %s to %s\n", name, prev)
-	return cause
 }

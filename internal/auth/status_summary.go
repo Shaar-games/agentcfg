@@ -117,6 +117,11 @@ func loginRequiredSummary(name string) Summary {
 func LoginCommandFor(name string) string { return loginCommandForOS(name, runtime.GOOS) }
 
 func loginCommandForOS(name, goos string) string {
+	return "agentcfg auth login " + ServerArgument(name, goos)
+}
+
+// ServerArgument quotes one server identifier for a copyable CLI suggestion.
+func ServerArgument(name, goos string) string {
 	safe := name != "" && strings.IndexFunc(name, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
 	}) < 0
@@ -127,5 +132,5 @@ func loginCommandForOS(name, goos string) string {
 			name = "'" + strings.ReplaceAll(name, "'", "'\\''") + "'"
 		}
 	}
-	return "agentcfg auth login " + name
+	return name
 }

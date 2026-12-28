@@ -21,6 +21,7 @@ import (
 )
 
 var errInactiveServer = errors.New("a disabled native server was skipped")
+var errManagedProxy = errors.New("an existing agentcfg proxy was skipped")
 var errNativeRuntime = errors.New("Codex desktop session runtime is kept in its native configuration")
 
 func discoverServers(root *os.Root, plan *Plan, target target, source string) {
@@ -128,6 +129,9 @@ func discoverServers(root *os.Root, plan *Plan, target target, source string) {
 					}
 					plan.inactiveOrigins[name] = append(plan.inactiveOrigins[name], Origin{Harness: target.name, Source: source, Target: physical, Inactive: true})
 				}
+			}
+			if !inactive && errors.Is(err, errManagedProxy) {
+				kind = WarningManagedProxy
 			}
 			if errors.Is(err, errNativeRuntime) {
 				kind = WarningNativeRuntime
@@ -287,7 +291,7 @@ func convertServer(root *os.Root, harness, name string, raw json.RawMessage) (na
 			}
 		}
 		if isManagedProxy(server) {
-			return fail("an existing agentcfg proxy was skipped")
+			return nativeServerImport{}, errManagedProxy
 		}
 		server.Env, err = stringMap(fields[envKey])
 		if err != nil {

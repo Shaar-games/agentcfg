@@ -12,6 +12,7 @@ import (
 var nextPeer atomic.Uint64
 
 type peer struct {
+	harness     string
 	id          uint64
 	connection  net.Conn
 	out         chan wire.Message

@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"agentcfg/internal/config"
+	"agentcfg/internal/upstream"
 	"agentcfg/internal/wire"
 )
 
@@ -26,6 +30,16 @@ func runHelper() int {
 	switch os.Getenv("AGENTCFG_MCPTEST_MODE") {
 	case "ok":
 		return serveStdio()
+	case "launcher":
+		child := exec.Command(os.Args[0])
+		child.Env = append(os.Environ(), "AGENTCFG_MCPTEST_MODE=inherited-stdout")
+		child.Stdout = os.Stdout
+		if err := child.Run(); err != nil {
+			return 1
+		}
+	case "inherited-stdout":
+		_ = os.WriteFile(os.Getenv("AGENTCFG_MCPTEST_HEARTBEAT"), []byte("ready"), 0o600)
+		time.Sleep(15 * time.Second)
 	case "close-stdout":
 		hangAfterClosingStdout()
 		return 0
@@ -33,6 +47,7 @@ func runHelper() int {
 		fmt.Fprintf(os.Stderr, "unknown mcptest helper mode %q\n", os.Getenv("AGENTCFG_MCPTEST_MODE"))
 		return 2
 	}
+	return 0
 }
 
 func serveStdio() int {
@@ -126,7 +141,7 @@ func TestExecuteHappyPath(t *testing.T) {
 			},
 		},
 	})
-	stdout, stderr, err := runExecute(t, root, "test", "demo")
+	stdout, stderr, err := runExecute(t, root, "demo")
 	if err != nil {
 		t.Fatalf("execute: %v\nstderr: %s\nstdout: %s", err, stderr, stdout)
 	}
@@ -154,7 +169,7 @@ func TestExecuteMissingExecutable(t *testing.T) {
 			"command": "agentcfg-mcptest-missing-executable",
 		},
 	})
-	stdout, _, err := runExecute(t, root, "test", "ghost")
+	stdout, _, err := runExecute(t, root, "ghost")
 	if err == nil {
 		t.Fatalf("expected error, stdout: %s", stdout)
 	}
@@ -191,7 +206,7 @@ func TestExecuteCleanupAfterStdoutClosed(t *testing.T) {
 		},
 	})
 	start := time.Now()
-	stdout, stderr, err := runExecute(t, root, "test", "closer")
+	stdout, stderr, err := runExecute(t, root, "closer")
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatalf("expected failure\nstdout: %s\nstderr: %s", stdout, stderr)
@@ -233,29 +248,36 @@ func TestExecuteCleanupAfterStdoutClosed(t *testing.T) {
 
 func TestExecuteStreamableHTTPNotContacted(t *testing.T) {
 	root := t.TempDir()
-	const endpoint = "http://example.test/mcp"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("HTTP server contacted without --network")
+	}))
+	defer server.Close()
 	writeConfig(t, root, map[string]any{
 		"remote": map[string]any{
-			"type": "streamable-http",
-			"url":  endpoint,
+			"type":    "streamable-http",
+			"url":     server.URL + "/mcp?token=hidden-value",
+			"headers": map[string]string{"Authorization": "Bearer hidden-value"},
 		},
 	})
 	start := time.Now()
-	stdout, stderr, err := runExecute(t, root, "test", "remote")
+	stdout, stderr, err := runExecute(t, root, "remote")
 	if err != nil {
 		t.Fatalf("execute: %v\nstderr: %s\nstdout: %s", err, stderr, stdout)
 	}
 	if time.Since(start) > 3*time.Second {
 		t.Fatalf("http test took %s, stdout: %s", time.Since(start), stdout)
 	}
+	if strings.Contains(stdout+stderr, "hidden-value") {
+		t.Fatal("URL token exposed")
+	}
 	requireLines(t, stdout,
 		"remote: configuration PASS",
 		"remote: executable SKIPPED no local executable",
 		"remote: authentication PASS not_managed",
-		"remote: startup SKIPPED HTTP URL not contacted: "+endpoint,
-		"remote: transport SKIPPED HTTP URL not contacted: "+endpoint,
-		"remote: initialization SKIPPED HTTP URL not contacted: "+endpoint,
-		"remote: tools/list SKIPPED HTTP URL not contacted: "+endpoint,
+		"remote: startup SKIPPED HTTP URL not contacted (use --network)",
+		"remote: transport SKIPPED HTTP URL not contacted (use --network)",
+		"remote: initialization SKIPPED HTTP URL not contacted (use --network)",
+		"remote: tools/list SKIPPED HTTP URL not contacted (use --network)",
 		"remote: cleanup PASS no child process",
 		"PASS",
 	)
@@ -277,7 +299,7 @@ func TestExecuteLoginRequiredDoesNotFail(t *testing.T) {
 			},
 		},
 	})
-	stdout, stderr, err := runExecute(t, root, "test", "remote")
+	stdout, stderr, err := runExecute(t, root, "remote")
 	if err != nil {
 		t.Fatalf("login required failed the command: %v\nstderr: %s\nstdout: %s", err, stderr, stdout)
 	}
@@ -286,7 +308,7 @@ func TestExecuteLoginRequiredDoesNotFail(t *testing.T) {
 		!strings.Contains(stdout, "remote: authentication STORE ERROR") {
 		t.Fatalf("stdout: %s\nstderr: %s", stdout, stderr)
 	}
-	if !strings.Contains(stdout, "HTTP URL not contacted: "+endpoint) {
+	if !strings.Contains(stdout, "HTTP URL not contacted (use --network)") {
 		t.Fatalf("stdout: %s", stdout)
 	}
 	if strings.HasSuffix(strings.TrimSpace(stdout), "FAIL") {
@@ -309,7 +331,7 @@ func TestExecuteAll(t *testing.T) {
 			"url":  "http://example.test/mcp",
 		},
 	})
-	stdout, _, err := runExecute(t, root, "test", "--all")
+	stdout, _, err := runExecute(t, root, "--all")
 	if err == nil {
 		t.Fatalf("expected failure, stdout: %s", stdout)
 	}
@@ -318,7 +340,7 @@ func TestExecuteAll(t *testing.T) {
 	if broken < 0 || remote < 0 || broken > remote {
 		t.Fatalf("servers were not both tested in order:\n%s", stdout)
 	}
-	if !strings.Contains(stdout, "remote: startup SKIPPED HTTP URL not contacted: http://example.test/mcp") {
+	if !strings.Contains(stdout, "remote: startup SKIPPED HTTP URL not contacted (use --network)") {
 		t.Fatalf("stdout: %s", stdout)
 	}
 	if !strings.HasSuffix(strings.TrimSpace(stdout), "FAIL") {
@@ -331,7 +353,7 @@ func TestExecuteMissingServer(t *testing.T) {
 	writeConfig(t, root, map[string]any{
 		"demo": map[string]any{"type": "stdio", "command": "agentcfg-mcptest-missing-executable"},
 	})
-	stdout, _, err := runExecute(t, root, "test", "other")
+	stdout, _, err := runExecute(t, root, "other")
 	if err == nil {
 		t.Fatal("expected missing server error")
 	}
@@ -349,7 +371,7 @@ func TestExecuteConfigurationMissingFields(t *testing.T) {
 		"badhttp": map[string]any{"type": "streamable-http"},
 	})
 	for _, name := range []string{"bad", "badhttp"} {
-		stdout, stderr, err := runExecute(t, root, "test", name)
+		stdout, stderr, err := runExecute(t, root, name)
 		if err == nil {
 			t.Fatalf("%s: expected error\n%s", name, stdout)
 		}
@@ -367,10 +389,10 @@ func TestExecuteConfigurationMissingFields(t *testing.T) {
 
 func TestExecuteUsageAndEmptyAll(t *testing.T) {
 	root := t.TempDir()
-	if _, _, err := runExecute(t, root, "test"); err == nil {
+	if _, _, err := runExecute(t, root); err == nil {
 		t.Fatal("expected usage error")
 	}
-	stdout, _, err := runExecute(t, root, "test", "--all")
+	stdout, _, err := runExecute(t, root, "--all")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,24 +402,115 @@ func TestExecuteUsageAndEmptyAll(t *testing.T) {
 }
 
 func TestResolveExecutableDoesNotShellSplit(t *testing.T) {
-	if _, err := resolveExecutable("go version"); err == nil {
+	if _, err := upstream.ResolveExecutable(config.Server{Command: "go version"}); err == nil {
 		t.Fatal("command line was resolved as an executable")
 	}
 	missing := filepath.Join(t.TempDir(), "missing.exe")
-	if _, err := resolveExecutable(missing); err == nil {
+	if _, err := upstream.ResolveExecutable(config.Server{Command: missing}); err == nil {
 		t.Fatal("missing absolute file resolved")
 	}
 }
 
 func TestConfigurationRequiresTransportFields(t *testing.T) {
-	if err := validateConfiguration(config.Server{Type: "stdio"}); err == nil {
-		t.Fatal("stdio without command")
+	root := t.TempDir()
+	writeConfig(t, root, map[string]any{
+		"stdio": config.Server{Type: "stdio"},
+		"http":  config.Server{Type: "streamable-http"},
+		"sse":   config.Server{Type: "sse", URL: "https://example.test/mcp"},
+	})
+	out, _, err := runExecute(t, root, "--all")
+	if err == nil {
+		t.Fatal("invalid definitions were skipped")
 	}
-	if err := validateConfiguration(config.Server{Type: "streamable-http"}); err == nil {
-		t.Fatal("http without url")
+	for _, name := range []string{"stdio", "http", "sse"} {
+		if !strings.Contains(out, name+": configuration FAIL") {
+			t.Fatalf("no configuration failure reported for %s: %s", name, out)
+		}
 	}
-	if err := validateConfiguration(config.Server{Type: "sse", URL: "https://example.test/mcp"}); err == nil {
-		t.Fatal("sse was accepted")
+}
+
+func TestInheritedStdoutInterruptedByDeadline(t *testing.T) {
+	root := t.TempDir()
+	ready := filepath.Join(root, "ready")
+	writeConfig(t, root, map[string]any{
+		"launcher": config.Server{Type: "stdio", Command: testExecutable(t), Env: map[string]string{
+			"AGENTCFG_MCPTEST_HELPER": "1", "AGENTCFG_MCPTEST_MODE": "launcher", "AGENTCFG_MCPTEST_HEARTBEAT": ready,
+		}},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	var out bytes.Buffer
+	if err := Execute(ctx, root, []string{"launcher"}, &out, nil); err == nil {
+		t.Fatal("launcher did not time out")
+	}
+	if _, err := os.Stat(ready); err != nil || time.Since(start) > 8*time.Second {
+		t.Fatalf("child did not inherit stdout or cleanup took too long: %v, %s", err, out.String())
+	}
+	requireLines(t, out.String(), "launcher: initialization FAIL context deadline exceeded", "launcher: cleanup PASS")
+}
+
+func TestHTTPExplicitCheck(t *testing.T) {
+	for _, mode := range []string{"legacy", "modern", "invalid-tools", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				var msg wire.Message
+				if json.NewDecoder(r.Body).Decode(&msg) != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var response wire.Message
+				switch msg.Method() {
+				case "initialize":
+					if mode == "modern" {
+						response = wire.Error(msg.ID(), -32601, "method not found")
+					} else {
+						response = wire.Result(msg.ID(), map[string]any{"protocolVersion": protocolVersion, "capabilities": map[string]any{}, "serverInfo": map[string]string{"name": "test", "version": "0"}})
+					}
+				case "notifications/initialized":
+					w.WriteHeader(http.StatusAccepted)
+					return
+				case "server/discover":
+					response = wire.Result(msg.ID(), map[string]any{"supportedVersions": []string{wire.ModernProtocolVersion}})
+				case "tools/list":
+					if wire.IsModernRequest(msg) != (mode == "modern") {
+						t.Error("wrong protocol negotiated")
+					}
+					response = wire.Result(msg.ID(), map[string]any{"tools": []any{}})
+					if mode == "invalid-tools" {
+						response = wire.Result(msg.ID(), map[string]any{"other": "secret-value"})
+					}
+					if mode == "error" {
+						response = wire.Error(msg.ID(), -32603, "secret-value")
+					}
+				default:
+					t.Errorf("unexpected method %s", msg.Method())
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(response)
+			}))
+			defer server.Close()
+			writeConfig(t, root, map[string]any{"test": config.Server{Type: "streamable-http", URL: server.URL + "/?api_key=secret-value"}})
+			out, diag, err := runExecute(t, root, "test", "--network")
+			if strings.Contains(out+diag, "secret-value") {
+				t.Fatal("credentials exposed")
+			}
+			if mode == "legacy" || mode == "modern" {
+				if err != nil {
+					t.Fatalf("%v\n%s\n%s", err, out, diag)
+				}
+				requireLines(t, out, "test: initialization PASS", "test: tools/list PASS", "test: cleanup PASS")
+			} else if err == nil || !strings.Contains(out, "test: tools/list FAIL") {
+				t.Fatalf("invalid result accepted: %s", out)
+			}
+		})
 	}
 }
 

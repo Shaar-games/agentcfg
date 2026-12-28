@@ -310,13 +310,13 @@ func TestSharedSessionSpecificOperationsAreRejected(t *testing.T) {
 }
 
 func TestEmptyHarnessSelectionDisablesRegisteredHarnesses(t *testing.T) {
-	if harnessEnabled(nil, "cursor") {
+	if config.HarnessEnabled(nil, "cursor") {
 		t.Fatal("empty selection enabled cursor")
 	}
-	if !harnessEnabled([]string{"cursor"}, "cursor") {
+	if !config.HarnessEnabled([]string{"cursor"}, "cursor") {
 		t.Fatal("selected harness rejected")
 	}
-	if harnessEnabled([]string{"codex"}, "cursor") {
+	if config.HarnessEnabled([]string{"codex"}, "cursor") {
 		t.Fatal("unselected harness accepted")
 	}
 }

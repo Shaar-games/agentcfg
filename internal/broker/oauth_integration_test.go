@@ -277,7 +277,7 @@ func (f *oauthStdioFixture) fetch(ctx context.Context, redirect string, args *sd
 	return auth.ParseAuthorizationResponse(redirect, response.Header.Get("Location"))
 }
 
-func oauthStdioHome(t *testing.T, endpoint, sharing string, headers map[string]string) string {
+func isolateRuntimeHome(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	for _, name := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"} {
@@ -306,10 +306,16 @@ func oauthStdioHome(t *testing.T, endpoint, sharing string, headers map[string]s
 			t.Error(err)
 		}
 	})
-	t.Setenv("AGENTCFG_OAUTH_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x6e}, 32)))
 	if err := os.MkdirAll(filepath.Join(root, ".agentcfg"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return root
+}
+
+func oauthStdioHome(t *testing.T, endpoint, sharing string, headers map[string]string) string {
+	t.Helper()
+	root := isolateRuntimeHome(t)
+	t.Setenv("AGENTCFG_OAUTH_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x6e}, 32)))
 	entry := map[string]any{"type": "streamable-http", "url": endpoint, "sharing": sharing}
 	if headers != nil {
 		entry["headers"] = headers

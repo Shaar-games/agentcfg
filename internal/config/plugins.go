@@ -8,22 +8,14 @@ import (
 	"strings"
 )
 
-// pluginSchema (load.go) is the Agent Plugins 1.0.0 manifest URL.
-// pluginSchemaV11 is accepted beside it. Schemas are never fetched.
-const pluginSchemaV11 = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
-
-func acceptedPluginSchema(schema string) bool {
-	return schema == pluginSchema || schema == pluginSchemaV11
-}
-
 func (l *loader) loadPlugins() {
 	path := filepath.Join(l.agents, "plugins")
 	entries, err := os.ReadDir(path)
-	if os.IsNotExist(err) {
+	if missingSource(path, err) {
 		return
 	}
 	if err != nil {
-		l.warn(path, err)
+		l.fault(path, err)
 		return
 	}
 	names := map[string]string{}
@@ -31,7 +23,7 @@ func (l *loader) loadPlugins() {
 		candidate := filepath.Join(path, entry.Name())
 		root, err := resolveExisting(candidate)
 		if err != nil {
-			l.warn(candidate, err)
+			l.fault(candidate, err)
 			if entry.IsDir() {
 				l.config.Plugins = append(l.config.Plugins, PluginSummary{Path: candidate, Fault: err.Error()})
 			}
@@ -39,7 +31,7 @@ func (l *loader) loadPlugins() {
 		}
 		info, err := os.Stat(root)
 		if err != nil {
-			l.warn(candidate, err)
+			l.fault(candidate, err)
 			if entry.IsDir() {
 				l.config.Plugins = append(l.config.Plugins, PluginSummary{Path: root, Fault: err.Error()})
 			}
@@ -60,15 +52,41 @@ func (l *loader) loadPlugins() {
 			err = fmt.Errorf("duplicate plugin name %q; keeping %s (directory order)", summary.Name, previous)
 			summary.Fault = err.Error()
 			l.config.Plugins = append(l.config.Plugins, summary)
-			l.warn(candidate, err)
+			l.fault(candidate, err)
 			continue
 		}
 		names[summary.Name] = candidate
-		l.config.Plugins = append(l.config.Plugins, summary)
 		l.pluginRoots = append(l.pluginRoots, root)
-		l.loadPluginServers(root, summary.Name)
-		l.loadSkills(filepath.Join(candidate, "skills"), summary.Name, candidate, false)
+		before := len(l.config.LoadFaults)
+		l.loadComponents(summary, candidate)
+		if len(l.config.LoadFaults) > before {
+			summary.Fault = "one or more components failed validation"
+		}
+		l.config.Plugins = append(l.config.Plugins, summary)
 	}
+}
+
+// CheckPlugin validates a candidate in isolation before it is published.
+func CheckPlugin(sourceRoot, dir string) (PluginSummary, error) {
+	root, err := resolveExisting(dir)
+	if err != nil {
+		return PluginSummary{}, err
+	}
+	l := loader{config: &Config{Root: sourceRoot, Servers: map[string]Server{}}}
+	summary, err := l.loadManifest(root)
+	if err != nil {
+		return summary, err
+	}
+	l.loadComponents(summary, dir)
+	if len(l.config.LoadFaults) != 0 {
+		return summary, fmt.Errorf("%s", strings.Join(l.config.LoadFaults, "; "))
+	}
+	return summary, nil
+}
+
+func (l *loader) loadComponents(summary PluginSummary, candidate string) {
+	l.loadPluginServers(summary)
+	l.loadSkills(filepath.Join(candidate, "skills"), summary.Name, candidate, summary.Schema == pluginSchemaV11)
 }
 
 func (l *loader) loadManifest(root string) (PluginSummary, error) {
@@ -90,7 +108,10 @@ func (l *loader) loadManifest(root string) (PluginSummary, error) {
 		return summary, err
 	}
 	summary.Schema = schema
-	if !acceptedPluginSchema(schema) {
+	if schema == pluginSchemaV11 && !within(root, path) {
+		return summary, fmt.Errorf("plugin.json escapes the plugin root")
+	}
+	if !SupportedPluginSchema(schema) {
 		return summary, fmt.Errorf("unsupported plugin $schema %q; expected %s or %s", schema, pluginSchema, pluginSchemaV11)
 	}
 	name, err := stringField(fields, "name", true)
@@ -98,15 +119,13 @@ func (l *loader) loadManifest(root string) (PluginSummary, error) {
 		return summary, err
 	}
 	summary.Name = name
-	if !validPluginName(name) {
+	if !ValidPluginName(name) {
 		return summary, fmt.Errorf("plugin name must be 1-64 lowercase ASCII letters, numbers, dots or hyphens; alphanumeric ends; no -- or ..")
 	}
 	if err = validateManifestMetadata(fields); err != nil {
 		return summary, err
 	}
-	if err = l.applyManifestDetails(&summary, root, path, fields); err != nil {
-		return summary, err
-	}
+	l.applyManifestDetails(&summary, root, path, fields)
 	if raw, exists := fields["extensions"]; exists {
 		var extensions map[string]json.RawMessage
 		if json.Unmarshal(raw, &extensions) != nil || extensions == nil {
@@ -118,7 +137,13 @@ func (l *loader) loadManifest(root string) (PluginSummary, error) {
 	return summary, nil
 }
 
-func validPluginName(name string) bool {
+// SupportedPluginSchema recognizes the exact published manifest identifiers.
+func SupportedPluginSchema(schema string) bool {
+	return schema == pluginSchema || schema == pluginSchemaV11
+}
+
+// ValidPluginName checks the portable identifier before it is used as a path.
+func ValidPluginName(name string) bool {
 	if len(name) < 1 || len(name) > 64 || strings.Contains(name, "--") || strings.Contains(name, "..") {
 		return false
 	}
@@ -135,7 +160,7 @@ func validPluginName(name string) bool {
 }
 
 func validateManifestMetadata(fields map[string]json.RawMessage) error {
-	for _, key := range []string{"version", "displayName", "description", "homepage", "repository", "license"} {
+	for _, key := range []string{"version", "displayName", "description", "homepage", "repository", "license", "privacyPolicyUrl", "termsOfServiceUrl"} {
 		if _, err := stringField(fields, key, false); err != nil {
 			return err
 		}
@@ -160,25 +185,29 @@ func validateManifestMetadata(fields map[string]json.RawMessage) error {
 	return nil
 }
 
-func (l *loader) loadPluginServers(root, name string) {
+func (l *loader) loadPluginServers(summary PluginSummary) {
+	root := summary.Path
 	location := filepath.Join(root, "mcp.json")
 	if _, err := os.Lstat(location); os.IsNotExist(err) {
 		return
 	}
 	path, err := linkedReadPath(root, location, false)
+	if err == nil && summary.Schema == pluginSchemaV11 && !within(root, path) {
+		err = fmt.Errorf("mcp.json escapes the plugin root")
+	}
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
 	data, err := readBounded(path)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
-	entries, err := serverDocument(data, true)
+	entries, err := serverDocument(data, summary.Schema)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
-	l.loadServerEntries(entries, location, root, name)
+	l.loadServerEntries(entries, location, summary)
 }

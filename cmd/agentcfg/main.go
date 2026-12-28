@@ -64,7 +64,7 @@ Setup and inspection:
   explain               Show where a skill or MCP server comes from
   duplicates            Report duplicate skills and MCP definitions
   doctor                Diagnose configuration, the broker, and authentication
-  plugin                Install, link, inspect, update, or remove a plugin
+  plugin                Install, link, inspect, migrate skills, update or remove a plugin
   export                Write a redacted diagnostic report
 
 Runtime:
@@ -154,9 +154,19 @@ Use agentcfg <command> --help for options.`)
 	case "plugin":
 		return pluginops.Execute(ctx, home, args, output, diagnostics)
 	case "restart":
-		return runRestart(ctx, home, args[1:])
+		if err := flags.Parse(args[1:]); err != nil {
+			return helpResult(err)
+		}
+		if flags.NArg() != 1 || strings.TrimSpace(flags.Arg(0)) == "" {
+			return errors.New("usage: agentcfg restart <server>")
+		}
+		return broker.Restart(ctx, home, flags.Arg(0))
 	case "reload":
-		return runReload(ctx, home, args[1:])
+		changed := flags.Bool("changed", false, "renew backends whose configuration changed")
+		if err := parse(flags, args[1:]); err != nil {
+			return helpResult(err)
+		}
+		return broker.Reload(ctx, home, *changed)
 	case "logs":
 		return runLogs(ctx, home, args[1:], output, diagnostics)
 	case "connect":
@@ -277,6 +287,7 @@ func inspectOrServe(ctx context.Context, command, root string, input io.Reader, 
 		if err != nil {
 			authenticationWarning = "Authentication status could not be inspected; run agentcfg validate to check the configuration."
 		} else {
+			status.Compare(cfg.Servers)
 			states, err = inspectAuthentication(ctx, cfg)
 			if err != nil {
 				return err
@@ -294,7 +305,7 @@ func inspectOrServe(ctx context.Context, command, root string, input io.Reader, 
 				if backend.Isolated {
 					mode = "isolated"
 				}
-				fmt.Fprintf(&body, "%s: %s, PID %d, %d client(s), %d pending\n", backend.Name, mode, backend.PID, backend.Clients, backend.Pending)
+				fmt.Fprintf(&body, "%s: %s, PID %d, %d client(s), %d pending, %s\n", backend.Name, mode, backend.PID, backend.Clients, backend.Pending, backend.Generation)
 			}
 			for _, state := range states {
 				fmt.Fprintf(&body, "\nMCP: %s\n", state.Name)
@@ -419,6 +430,18 @@ func synchronize(ctx context.Context, flags *flag.FlagSet, root *string, args []
 	harnessName := flags.String("harness", "", "limit native destinations to one harness")
 	if err := parse(flags, args); err != nil {
 		return helpResult(err)
+	}
+	var invalid string
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "server", "skill", "harness", "plugin":
+			if strings.TrimSpace(f.Value.String()) == "" {
+				invalid = f.Name
+			}
+		}
+	})
+	if invalid != "" {
+		return fmt.Errorf("--%s cannot be empty", invalid)
 	}
 	if *apply && *dryRun {
 		return errors.New("--apply and --dry-run are mutually exclusive")

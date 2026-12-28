@@ -9,8 +9,47 @@ import (
 	"agentcfg/internal/config"
 )
 
+func TestUserSyncKeepsInstalledPluginAcrossFailedLoads(t *testing.T) {
+	home := syncTestRoot(t)
+	dir := filepath.Join(home, ".agentcfg", "plugins", "team")
+	settings := filepath.Join(home, ".agentcfg", "agentcfg.json")
+	manifest := filepath.Join(dir, "plugin.json")
+	const valid = `{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"team"}`
+	writeTestFile(t, settings, `{"harnesses":["codex"]}`)
+	writeTestFile(t, manifest, "\ufeff"+valid)
+	writeTestFile(t, filepath.Join(dir, "mcp.json"), `{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"tool":{"type":"stdio","command":"inert"}}}`)
+	writeTestFile(t, filepath.Join(dir, "skills", "review", "SKILL.md"), skillDoc("review", "Keep this."))
+	opts := Options{Root: home, Home: home, Scope: "user", Binary: filepath.Join(home, "agentcfg.exe")}
+	apply := func(broken bool) {
+		t.Helper()
+		cfg, err := config.Load(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(cfg.LoadFaults) != 0) != broken {
+			t.Fatalf("load faults: %v", cfg.LoadFaults)
+		}
+		plan := mustApply(t, cfg, opts)
+		if broken && len(plan.Changes) != 0 {
+			t.Fatalf("unexpected changes with failed load: %v", plan.Changes)
+		}
+		if plan.state.Configs[filepath.Join(home, ".codex", "config.toml")]["team.tool"] == "" ||
+			plan.state.Skills[filepath.Join(home, ".codex", "skills", "review")].Name != "team.review" {
+			t.Fatal("lost plugin ownership")
+		}
+	}
+	apply(false)
+	writeTestFile(t, manifest, "{")
+	apply(true)
+	writeTestFile(t, manifest, valid)
+	writeTestFile(t, settings, `{"harnesses":["codex"],"serverOverrides":{"team.tool":{"oauth":{"clientId":"test","redirectUrl":"http://127.0.0.1:9/callback"}}}}`)
+	apply(true)
+	writeTestFile(t, settings, `{"harnesses":["codex"]}`)
+	apply(false)
+}
+
 func TestLoadFaultSuppressesManagedRemovals(t *testing.T) {
-	root := t.TempDir()
+	root := syncTestRoot(t)
 	review := filepath.Join(root, ".agentcfg", "skills", "review")
 	demoSkill := filepath.Join(root, ".agentcfg", "plugins", "demo", "skills", "check")
 	writeTestFile(t, filepath.Join(review, "SKILL.md"), skillDoc("review", "Review original.\n"))
@@ -76,7 +115,7 @@ func TestLoadFaultSuppressesManagedRemovals(t *testing.T) {
 }
 
 func TestLoadFaultSuppressesInstructionRemoval(t *testing.T) {
-	home := t.TempDir()
+	home := syncTestRoot(t)
 	source := filepath.Join(home, ".agentcfg", "AGENTS.md")
 	writeTestFile(t, source, "# Shared\nKeep me.\n")
 	cfg := &config.Config{Root: home, Settings: config.Settings{Harnesses: []string{"codex"}}}
@@ -111,7 +150,7 @@ func TestLoadFaultSuppressesInstructionRemoval(t *testing.T) {
 }
 
 func TestLoadFaultStillInstallsFreshEntries(t *testing.T) {
-	root := t.TempDir()
+	root := syncTestRoot(t)
 	if err := os.MkdirAll(filepath.Join(root, ".agentcfg"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +172,7 @@ func TestLoadFaultStillInstallsFreshEntries(t *testing.T) {
 }
 
 func TestMissingPluginWithoutLoadFaultStillPrunes(t *testing.T) {
-	root := t.TempDir()
+	root := syncTestRoot(t)
 	demoSkill := filepath.Join(root, ".agentcfg", "plugins", "demo", "skills", "check")
 	writeTestFile(t, filepath.Join(demoSkill, "SKILL.md"), skillDoc("check", "Plugin.\n"))
 	cfg := &config.Config{

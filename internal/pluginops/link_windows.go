@@ -37,5 +37,5 @@ func createDirLink(ctx context.Context, dest, target string) error {
 }
 
 func unsafeLinkPath(path string) bool {
-	return unsafeText(path) || strings.ContainsAny(path, "&|<>^!\"")
+	return hasControl(path) || strings.ContainsAny(path, "&|<>^!%\"")
 }

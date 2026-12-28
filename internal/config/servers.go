@@ -12,7 +12,7 @@ import (
 	"unicode"
 )
 
-func serverDocument(data []byte, portable bool) (map[string]json.RawMessage, error) {
+func serverDocument(data []byte, manifestSchema string) (map[string]json.RawMessage, error) {
 	fields, err := object(data)
 	if err != nil {
 		return nil, err
@@ -20,13 +20,16 @@ func serverDocument(data []byte, portable bool) (map[string]json.RawMessage, err
 	if err = allowFields(fields, "$schema", "mcpServers"); err != nil {
 		return nil, err
 	}
-	if portable || fields["$schema"] != nil {
+	if manifestSchema != "" || fields["$schema"] != nil {
 		schema, err := stringField(fields, "$schema", true)
 		if err != nil {
 			return nil, err
 		}
-		if schema != mcpSchema {
-			return nil, fmt.Errorf("unsupported MCP $schema %q; expected %s", schema, mcpSchema)
+		if schema != mcpSchema && schema != mcpSchemaV11 {
+			return nil, fmt.Errorf("unsupported MCP $schema %q; expected %s or %s", schema, mcpSchema, mcpSchemaV11)
+		}
+		if manifestSchema != "" && (manifestSchema == pluginSchemaV11) != (schema == mcpSchemaV11) {
+			return nil, fmt.Errorf("MCP schema version does not match plugin.json")
 		}
 	}
 	servers, exists := fields["mcpServers"]
@@ -47,23 +50,33 @@ func validEntryName(name string) bool {
 	return strings.IndexFunc(name, unicode.IsControl) == -1
 }
 
-func (l *loader) loadServerEntries(entries map[string]json.RawMessage, source, pluginRoot, pluginName string) {
+func (l *loader) loadServerEntries(entries map[string]json.RawMessage, source string, plugin PluginSummary) {
 	for _, name := range sortedKeys(entries) {
 		id := name
-		if pluginName != "" {
-			id = pluginName + "." + name
+		if plugin.Name != "" {
+			id = plugin.Name + "." + name
 		}
 		location := source + ": server " + strconv.Quote(id)
-		if !validEntryName(name) {
-			l.warn(location, fmt.Errorf("server name must be nonempty and contain no control characters"))
-			continue
+		var server Server
+		var err error
+		if validEntryName(name) {
+			server, err = parseServer(entries[name], l.config.Root, plugin.Path, plugin.Name)
+			if err == nil && plugin.Schema == pluginSchemaV11 && server.Type == "stdio" {
+				if !bareCommand(server.Command) && !within(plugin.Path, server.Command) {
+					err = fmt.Errorf("command escapes the plugin root")
+				} else if !within(plugin.Path, server.Cwd) && !within(server.Env["PLUGIN_DATA"], server.Cwd) {
+					err = fmt.Errorf("cwd escapes the plugin root")
+				}
+			}
+		} else {
+			err = fmt.Errorf("server name must be nonempty and contain no control characters")
 		}
-		server, err := parseServer(entries[name], l.config.Root, pluginRoot, pluginName)
 		if err != nil {
-			l.warn(location, err)
+			l.fault(location, err)
+			l.config.InvalidServers = append(l.config.InvalidServers, id)
 			continue
 		}
-		server.Name, server.Source = id, source
+		server.Name, server.Source, server.Plugin = id, source, plugin.Name
 		l.addServer(server)
 	}
 }
@@ -94,7 +107,9 @@ func parseServer(raw json.RawMessage, root, pluginRoot, pluginName string) (Serv
 	default:
 		return Server{}, fmt.Errorf("unsupported transport %q; use stdio or streamable-http", kind)
 	}
-	if !portable {
+	if portable {
+		allowed = append(allowed, "extensions")
+	} else {
 		allowed = append(allowed, "harnesses", "sharing", "oauth")
 	}
 	if err = allowFields(fields, allowed...); err != nil {

@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"agentcfg/internal/pathutil"
 )
 
 const (
@@ -17,8 +20,18 @@ const (
 	mcpSchema    = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
 )
 
+// Config.Load resolves macOS /var and Windows short paths before reporting.
+func resolvedHome(t *testing.T) string {
+	t.Helper()
+	root, err := pathutil.Resolve(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func TestIdenticalPluginSkillsRecommendSingleSource(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedHome(t)
 	body := "Review the same instructions.\n"
 	writeSkill(t, filepath.Join(root, ".agentcfg", "plugins", "one", "skills", "review"), "review", body)
 	writeSkill(t, filepath.Join(root, ".agentcfg", "plugins", "two", "skills", "review"), "review", body)
@@ -49,7 +62,7 @@ func TestIdenticalPluginSkillsRecommendSingleSource(t *testing.T) {
 }
 
 func TestCanonicalAndPluginLeafRecommendsMigration(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedHome(t)
 	body := "Shared skill body.\n"
 	canonical := filepath.Join(root, ".agentcfg", "skills", "review")
 	plugin := filepath.Join(root, ".agentcfg", "plugins", "demo", "skills", "review")
@@ -68,6 +81,7 @@ func TestCanonicalAndPluginLeafRecommendsMigration(t *testing.T) {
 		plugin,
 		"keep a single source; the file trees are byte-identical",
 		"migrate to the plugin copy under .agentcfg/plugins (plugin demo)",
+		"agentcfg plugin migrate demo",
 	)
 	if strings.Contains(stdout, "mcp:") {
 		t.Fatalf("--skills included MCP output:\n%s", stdout)
@@ -75,7 +89,7 @@ func TestCanonicalAndPluginLeafRecommendsMigration(t *testing.T) {
 }
 
 func TestSameManifestNameIdenticalTrees(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedHome(t)
 	body := "One manifest shared by two directories.\n"
 	alpha := filepath.Join(root, ".agentcfg", "skills", "alpha")
 	beta := filepath.Join(root, ".agentcfg", "skills", "beta")
@@ -95,7 +109,7 @@ func TestSameManifestNameIdenticalTrees(t *testing.T) {
 }
 
 func TestSkillContentDiffAndExtraFile(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedHome(t)
 	canonical := filepath.Join(root, ".agentcfg", "skills", "review")
 	plugin := filepath.Join(root, ".agentcfg", "plugins", "demo", "skills", "review")
 	writeSkill(t, canonical, "review", "canonical-body\n")
@@ -161,7 +175,7 @@ func TestSkillDiffIsBounded(t *testing.T) {
 }
 
 func TestSymlinkSkillsShareOneSource(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedHome(t)
 	canonical := filepath.Join(root, ".agentcfg", "skills", "review")
 	writeSkill(t, canonical, "review", "linked body\n")
 	writePluginManifest(t, root, "demo", "demo")
@@ -187,7 +201,7 @@ func TestSymlinkSkillsShareOneSource(t *testing.T) {
 }
 
 func TestMCPProvidersAreCanonicalAndPlugin(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedHome(t)
 	writeMCP(t, filepath.Join(root, ".agentcfg", "mcp.json"), false, `{"echo":{"command":"inert"},"only-canonical":{"command":"inert"}}`)
 	writePluginManifest(t, root, "demo", "demo")
 	writeMCP(t, filepath.Join(root, ".agentcfg", "plugins", "demo", "mcp.json"), true, `{"echo":{"command":"inert"},"only-plugin":{"command":"inert"}}`)
@@ -225,7 +239,7 @@ func TestMCPProvidersAreCanonicalAndPlugin(t *testing.T) {
 }
 
 func TestMCPCollisionWarningReportsBothSources(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedHome(t)
 	// The loaded ids collide: canonical "demo.echo" and plugin demo's "echo".
 	// The raw keys differ, so the report has to use the load warning.
 	writeMCP(t, filepath.Join(root, ".agentcfg", "mcp.json"), false, `{"demo.echo":{"command":"inert"}}`)
@@ -243,6 +257,75 @@ func TestMCPCollisionWarningReportsBothSources(t *testing.T) {
 		"canonical configuration",
 		"plugin \"demo\"",
 	)
+}
+
+func TestNativeProvidersExcludeManagedProxies(t *testing.T) {
+	root := resolvedHome(t)
+	writeMCP(t, filepath.Join(root, ".agentcfg", "mcp.json"), false, `{"echo":{"command":"inert"},"other":{"command":"inert"}}`)
+	native := filepath.Join(root, ".cursor", "mcp.json")
+	writeMCP(t, native, false, `{"echo":{"command":"native","args":["secret-value"]},"other":{"command":"agentcfg","args":["connect","--server","other","--harness","cursor"]}}`)
+	out, _, err := run(t, root, "--mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContains(t, out, "server echo", "provider: native cursor "+native, "provider: canonical")
+	if strings.Contains(out, "secret-value") || strings.Contains(out, "server other") {
+		t.Fatalf("credentials or managed proxies were reported: %s", out)
+	}
+}
+
+func TestEnabledNativePluginProviders(t *testing.T) {
+	root := resolvedHome(t)
+	const entries = `{"echo":{"command":"inert","env":{"API_KEY":"secret-value"}},"off":{"command":"inert"}}`
+	writeMCP(t, filepath.Join(root, ".agentcfg", "mcp.json"), false, entries)
+	putFile(t, filepath.Join(root, ".codex", "config.toml"), `[plugins."kit@tools"]
+enabled = true
+[plugins."kit@tools".mcp_servers.off]
+enabled = false
+[plugins."disabled@tools"]
+enabled = false
+[plugins."ambiguous@tools"]
+enabled = true`)
+	for _, path := range []string{"kit/1", "disabled/1", "ambiguous/1", "ambiguous/2"} {
+		writeMCP(t, filepath.Join(root, ".codex", "plugins", "cache", "tools", path, ".mcp.json"), false, entries)
+	}
+	claude := filepath.Join(root, ".claude", "plugins", "cache", "tools", "review", "1")
+	writeMCP(t, filepath.Join(claude, ".mcp.json"), false, `{"echo":{"command":"inert"}}`)
+	putFile(t, filepath.Join(root, ".claude", "settings.json"), `{"enabledPlugins":{"review@tools":true,"other@tools":true}}`)
+	install, err := json.Marshal(claude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, filepath.Join(root, ".claude", "plugins", "installed_plugins.json"), `{"plugins":{"review@tools":[{"scope":"user","installPath":`+string(install)+`}],"other@tools":[{"scope":"project","installPath":`+string(install)+`}]}}`)
+	out, _, err := run(t, root, "--mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContains(t, out, "server echo", "provider: native codex plugin kit@tools", "provider: native claude-code plugin review@tools", "provider: canonical")
+	for _, excluded := range []string{"secret-value", "server off", "other@tools", "ambiguous@tools", "disabled@tools"} {
+		if strings.Contains(out, excluded) {
+			t.Fatalf("reported %q: %s", excluded, out)
+		}
+	}
+}
+
+func TestTWGRecommendationRequiresManagedSource(t *testing.T) {
+	root := resolvedHome(t)
+	writeSkill(t, filepath.Join(root, ".agentcfg", "skills", "review"), "review", "local\n")
+	source := filepath.Join(root, ".twg", "skills", "review")
+	writeSkill(t, source, "review", "external\n")
+	dest := filepath.Join(root, ".cursor", "skills", "review")
+	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(source, dest); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	out, _, err := run(t, root, "--skills")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContains(t, out, "managed by TWG", source)
 }
 
 func TestFlagsFilterSections(t *testing.T) {

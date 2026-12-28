@@ -109,18 +109,8 @@ func modernProtocolError(message wire.Message) bool {
 // decision, including malformed or incomplete result objects. The original
 // message is still delivered unchanged for the caller to validate.
 func modernDiscoveryResult(message wire.Message) bool {
-	var result struct {
-		SupportedVersions []string `json:"supportedVersions"`
-	}
-	if message["error"] != nil || json.Unmarshal(message["result"], &result) != nil {
-		return false
-	}
-	for _, version := range result.SupportedVersions {
-		if version == wire.ModernProtocolVersion {
-			return true
-		}
-	}
-	return false
+	supported, err := wire.SupportsModern(message["result"])
+	return message["error"] == nil && err == nil && supported
 }
 
 func rpcErrorCode(message wire.Message) int {

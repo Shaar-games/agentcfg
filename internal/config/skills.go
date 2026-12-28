@@ -17,45 +17,45 @@ import (
 
 const maxFrontmatterBytes = 64 << 10
 
-func (l *loader) loadSkills(location, plugin, boundary string, standalone bool) {
+func (l *loader) loadSkills(location, plugin, boundary string, strict bool) {
+	resolve := linkedReadPath
+	if strict {
+		resolve = containedPath
+	}
 	if _, err := os.Lstat(location); os.IsNotExist(err) {
 		return
 	}
-	path, err := linkedReadPath(boundary, location, false)
+	path, err := resolve(boundary, location, false)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
 	for _, entry := range entries {
 		candidate := filepath.Join(location, entry.Name())
-		directory, err := resolveExisting(candidate)
+		directory, err := resolve(boundary, candidate, false)
 		if err != nil {
-			l.warn(candidate, err)
+			l.fault(candidate, err)
 			continue
 		}
 		info, err := os.Stat(directory)
 		if err != nil {
-			l.warn(candidate, err)
+			l.fault(candidate, err)
 			continue
 		}
 		if !info.IsDir() {
 			continue
 		}
-		if standalone && l.generatedSkill(directory) {
-			continue
-		}
-		if _, err = linkedReadPath(boundary, candidate, false); err != nil {
-			l.warn(candidate, err)
+		if plugin == "" && l.generatedSkill(directory) {
 			continue
 		}
 		// Preserve the discovered basename for harness installation, including
 		// an in-root directory alias whose target has a different basename.
-		l.loadSkill(candidate, entry.Name(), plugin, boundary)
+		l.loadSkill(candidate, entry.Name(), plugin, boundary, strict)
 	}
 }
 
@@ -75,33 +75,39 @@ func (l *loader) generatedSkill(directory string) bool {
 	return false
 }
 
-func (l *loader) loadSkill(directory, dirname, plugin, boundary string) {
+func (l *loader) loadSkill(directory, dirname, plugin, boundary string, strict bool) {
 	location := filepath.Join(directory, "SKILL.md")
 	if _, err := os.Lstat(location); os.IsNotExist(err) {
 		return
 	}
-	path, err := linkedReadPath(boundary, location, false)
+	readPath := linkedReadPath
+	opts := fsstate.Options{FollowLinks: true, MetadataOnly: true}
+	if strict {
+		readPath = containedPath
+		opts.Boundary = boundary
+	}
+	path, err := readPath(boundary, location, false)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
 	data, err := readBounded(path)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
 	name, err := validateSkill(data, dirname)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
 	harnesses, err := skillHarnesses(data)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
-	if err = validateSkillTree(directory, boundary); err != nil {
-		l.warn(location, err)
+	if _, err = fsstate.Capture(directory, opts); err != nil {
+		l.fault(location, err)
 		return
 	}
 	if plugin != "" {
@@ -323,12 +329,4 @@ func validateYAMLNode(node *yaml.Node, depth int, count *int) error {
 		}
 	}
 	return nil
-}
-
-func validateSkillTree(root, boundary string) error {
-	if _, err := linkedReadPath(boundary, root, false); err != nil {
-		return err
-	}
-	_, err := fsstate.Capture(root, fsstate.Options{FollowLinks: true, MetadataOnly: true})
-	return err
 }

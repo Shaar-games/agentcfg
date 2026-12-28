@@ -3,6 +3,7 @@ package doctor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,11 +15,11 @@ import (
 	"time"
 
 	"agentcfg/internal/broker"
+	"agentcfg/internal/config"
 )
 
 func TestNetworkProxyConfiguration(t *testing.T) {
 	clearProxyEnv(t)
-	unsetOAuthKey(t)
 	// Windows stores HTTP_PROXY and http_proxy as one variable, so the
 	// lowercase name must not be cleared after the value is set.
 	t.Setenv("HTTP_PROXY", "http://leakuser:SUPERSECRETVALUE@127.0.0.1:8080")
@@ -35,17 +36,19 @@ func TestNetworkProxyConfiguration(t *testing.T) {
 			}
 		}
 	}`)
+	writeFile(t, filepath.Join(root, ".cursor", "mcp.json"), `{"mcpServers":{"alpha":{"command":"node","env":{"HTTP_PROXY":"http://internal:PRIVATE@native.example"}}}}`)
 	stdout, stderr, err := runDoctor(t, root, "network")
 	if err != nil {
 		t.Fatal(err)
 	}
 	combined := stdout + "\n" + stderr
-	forbid(t, "proxy", combined, "SUPERSECRETVALUE", "leakuser", "otheruser", "alice", "http://")
+	forbid(t, "proxy", combined, "SUPERSECRETVALUE", "leakuser", "otheruser", "alice", "http://", "PRIVATE", "native.example")
 	for _, part := range []string{
 		"detached process environment was not observed",
 		"proxy configuration only; servers were not contacted",
 		"process HTTP proxy: set",
 		"process HTTPS proxy: unset",
+		"cursor native alpha differs in HTTP_PROXY",
 		"process NO_PROXY: localhost,127.0.0.1",
 		"SSL_CERT_FILE: set (corp.pem)",
 		"SSL_CERT_DIR: unset",
@@ -78,7 +81,7 @@ func TestNetworkProbeClasses(t *testing.T) {
 			_, _ = w.Write([]byte("SUPERSECRETVALUE"))
 		}))
 		defer server.Close()
-		result := probeServer(context.Background(), "remote", server.URL)
+		result := probeServer(context.Background(), config.Server{Name: "remote", URL: server.URL})
 		if result.Class != "proxy" || strings.Contains(result.Detail, "SUPERSECRETVALUE") {
 			t.Fatalf("%+v", result)
 		}
@@ -88,7 +91,7 @@ func TestNetworkProbeClasses(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		}))
 		defer server.Close()
-		result := probeServer(context.Background(), "remote", server.URL)
+		result := probeServer(context.Background(), config.Server{Name: "remote", URL: server.URL})
 		if result.Class != "tls" {
 			t.Fatalf("%+v", result)
 		}
@@ -101,7 +104,7 @@ func TestNetworkProbeClasses(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 		started := time.Now()
-		result := probeServer(ctx, "slow", server.URL)
+		result := probeServer(ctx, config.Server{Name: "slow", URL: server.URL})
 		if time.Since(started) > 4*time.Second {
 			t.Fatal("probe waited for the full client timeout")
 		}
@@ -126,7 +129,7 @@ func TestNetworkProbeClasses(t *testing.T) {
 			http.Redirect(w, r, "http://leakuser:SUPERSECRETVALUE@"+target.Host+"/taken", http.StatusFound)
 		}))
 		defer first.Close()
-		result := probeServer(context.Background(), "remote", first.URL)
+		result := probeServer(context.Background(), config.Server{Name: "remote", URL: first.URL})
 		if result.Class != "http" || !strings.Contains(result.Detail, "redirect containing credentials was not followed") {
 			t.Fatalf("%+v", result)
 		}
@@ -177,6 +180,38 @@ func TestProxyDiff(t *testing.T) {
 	}
 	if proxyDiffs(broker.ProxySnapshot{NoProxy: "localhost"}, broker.ProxySnapshot{NoProxy: "localhost"}) != nil {
 		t.Fatal("matching snapshots differ")
+	}
+}
+
+func TestNetworkProbeUsesServerProxyAndExclusions(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("REQUEST_METHOD", "")
+	var hits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Hostname() != "mcp.example" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" {
+			t.Error("unexpected proxy request or credentials")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxy.Close()
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, ".agentcfg", "mcp.json"), `{"mcpServers":{
+		"remote":{"url":"http://mcp.example/mcp?code=PRIVATE","headers":{"Authorization":"PRIVATE"}},
+		"bypass":{"url":"http://mcp.example/mcp"}
+	}}`)
+	writeFile(t, filepath.Join(root, ".agentcfg", "agentcfg.json"), fmt.Sprintf(`{"serverOverrides":{
+		"remote":{"proxy":{"HTTP_PROXY":%q}},
+		"bypass":{"proxy":{"HTTP_PROXY":%q,"NO_PROXY":".example"}}
+	}}`, proxy.URL, proxy.URL))
+	out, diagnostics, err := runDoctor(t, root, "network", "--server", "remote", "--json")
+	if err != nil || hits.Load() != 1 || !strings.Contains(out, `"class": "ok"`) {
+		t.Fatalf("proxy hits %d: %v %s", hits.Load(), err, out)
+	}
+	forbid(t, "proxy route", out+diagnostics, "PRIVATE")
+	out, _, err = runDoctor(t, root, "network")
+	if err != nil || hits.Load() != 1 || !strings.Contains(out, "bypass route: direct") {
+		t.Fatalf("NO_PROXY ignored or unexpected probe: %v %s", err, out)
 	}
 }
 

@@ -26,7 +26,7 @@ func RunList(ctx context.Context, root string, input io.Reader, output io.Writer
 		if err != nil {
 			return err
 		}
-		choices := overviewNavigationOptions(cfg, len(discoverPlugins(root, cfg)))
+		choices := overviewNavigationOptions(cfg, len(cfg.Plugins))
 		authentication, err := s.authenticationSummaries(cfg)
 		if err != nil {
 			return err

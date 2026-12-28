@@ -32,25 +32,31 @@ type pending struct {
 }
 
 type backend struct {
-	name          string
-	isolated      bool
-	transport     upstream.Transport
-	ctx           context.Context
-	cancel        context.CancelFunc
-	timeoutNS     atomic.Int64
-	closeOnce     sync.Once
-	cancellations chan wire.Message
-	authorization *authorizationRelay
-	configID      string
-	started       time.Time
-	restarts      int
-	lastError     string
+	name            string
+	isolated        bool
+	transport       upstream.Transport
+	ctx             context.Context
+	cancel          context.CancelFunc
+	timeoutNS       atomic.Int64
+	closeOnce       sync.Once
+	cancellations   chan wire.Message
+	authorization   *authorizationRelay
+	configID        string
+	started         time.Time
+	restarts        int
+	lastError       string
+	events          *eventLog
+	lastInitialized string
+	protocolVersion string
 
-	mu       sync.Mutex
-	peers    map[*peer]bool
-	pending  map[string]*pending
-	progress map[string]*pending
-	lastUsed time.Time
+	mu                  sync.Mutex
+	initRetry           retryState
+	discoveryRetry      retryState
+	isolatedHandshakeID string
+	peers               map[*peer]bool
+	pending             map[string]*pending
+	progress            map[string]*pending
+	lastUsed            time.Time
 
 	initMu      sync.Mutex
 	initResult  json.RawMessage
@@ -159,13 +165,19 @@ func (b *backend) close() {
 }
 
 func (b *backend) handle(p *peer, message wire.Message) {
+	method := message.Method()
 	if b.isolated {
+		if message.HasID() && (method == "initialize" || method == "server/discover") {
+			b.mu.Lock()
+			b.isolatedHandshakeID = string(message.ID())
+			b.mu.Unlock()
+		}
 		if err := b.transport.Write(message); err != nil {
+			b.recordError("MCP write failed")
 			p.close()
 		}
 		return
 	}
-	method := message.Method()
 	if method == "initialize" && message.HasID() {
 		if !p.initialized.CompareAndSwap(0, 1) {
 			p.send(wire.Error(message.ID(), -32600, "initialize already received on this connection"))
@@ -254,6 +266,9 @@ func (b *backend) initialize(p *peer, message wire.Message) {
 		return
 	}
 	if b.initResult == nil {
+		if b.handshakePaused(&b.initRetry, p, message) {
+			return
+		}
 		result, err := b.initializeUpstream(p, message)
 		if err != nil {
 			p.initialized.Store(0)
@@ -261,17 +276,27 @@ func (b *backend) initialize(p *peer, message wire.Message) {
 			return
 		}
 		if result["error"] != nil {
+			b.handshakeFailed(&b.initRetry, "MCP initialization failed")
 			result["id"] = message.ID()
 			p.initialized.Store(0)
 			p.send(result)
 			return
 		}
-		b.initResult = sanitizeCapabilities(result["result"])
-		b.protocolEra = 1
-		if err := b.transport.Write(wire.Notification("notifications/initialized", nil)); err != nil {
+		version := negotiatedVersion(result["result"])
+		if version == "" {
+			b.recordError("invalid MCP initialization response")
+			// A malformed success may already have initialized the upstream.
 			b.close()
 			return
 		}
+		b.initResult = sanitizeCapabilities(result["result"])
+		b.protocolEra = 1
+		if err := b.transport.Write(wire.Notification("notifications/initialized", nil)); err != nil {
+			b.recordError("MCP initialized notification failed")
+			b.close()
+			return
+		}
+		b.initialized(version)
 	}
 	p.initialized.Store(2)
 	p.send(wire.Message{"jsonrpc": wire.Raw("2.0"), "id": message.ID(), "result": b.initResult})
@@ -292,6 +317,9 @@ func (b *backend) discover(p *peer, message wire.Message) {
 	if b.protocolEra == 1 {
 		p.initialized.Store(0)
 		p.send(wire.Error(message.ID(), -32601, "server/discover unavailable after legacy MCP initialization"))
+		return
+	}
+	if b.handshakePaused(&b.discoveryRetry, p, message) {
 		return
 	}
 	replies := make(chan wire.Message, 1)
@@ -344,6 +372,7 @@ waiting:
 			b.mu.Lock()
 			b.removeLocked(string(request.upstreamID), request)
 			b.mu.Unlock()
+			b.handshakeFailed(&b.discoveryRetry, "MCP discovery timed out")
 			p.initialized.Store(0)
 			p.send(wire.Error(message.ID(), -32001, "modern MCP discovery timed out; legacy initialization may be available"))
 			return
@@ -355,31 +384,27 @@ waiting:
 	}
 	response["id"] = message.ID()
 	if response["error"] != nil {
+		var failure struct{ Code int }
+		if json.Unmarshal(response["error"], &failure) == nil && (failure.Code == -32000 || failure.Code == -32001) {
+			b.handshakeFailed(&b.discoveryRetry, "MCP discovery failed")
+		}
 		p.initialized.Store(0)
 		p.send(response)
 		return
 	}
-	var result struct {
-		SupportedVersions []string `json:"supportedVersions"`
-	}
-	if json.Unmarshal(response["result"], &result) != nil {
+	supported, err := wire.SupportsModern(response["result"])
+	if err != nil {
 		p.initialized.Store(0)
 		p.send(wire.Error(message.ID(), -32600, "invalid MCP discovery response"))
 		return
 	}
-	supported := false
-	for _, v := range result.SupportedVersions {
-		if v == wire.ModernProtocolVersion {
-			supported = true
-			break
-		}
-	}
 	if !supported {
 		p.initialized.Store(0)
-		p.send(wire.Error(message.ID(), -32601, "upstream does not advertise MCP 2026-07-28"))
+		p.send(wire.Error(message.ID(), -32601, "upstream does not advertise MCP "+wire.ModernProtocolVersion))
 		return
 	}
 	b.protocolEra = 2
+	b.initialized(wire.ModernProtocolVersion)
 	p.initialized.Store(2)
 	p.send(response)
 }
@@ -460,6 +485,7 @@ func (b *backend) forward(owner *peer, message wire.Message, reply chan wire.Mes
 	}
 	b.mu.Unlock()
 	if err := b.transport.Write(forwarded); err != nil {
+		b.recordError("MCP write failed")
 		b.mu.Lock()
 		b.removeLocked(key, request)
 		b.mu.Unlock()
@@ -504,6 +530,9 @@ func (b *backend) readLoop() {
 			message, err = b.transport.Read()
 		}
 		if err != nil {
+			if b.ctx.Err() == nil {
+				b.recordError("MCP transport disconnected")
+			}
 			return
 		}
 		b.routeFrom(message, parentID)
@@ -519,6 +548,7 @@ func (b *backend) route(message wire.Message) {
 // boundary for notifications that don't contain their own request ID.
 func (b *backend) routeFrom(message wire.Message, parentID json.RawMessage) {
 	if b.isolated {
+		b.observeIsolatedResponse(message)
 		b.broadcast(message)
 		return
 	}
@@ -556,6 +586,9 @@ func (b *backend) routeFrom(message wire.Message, parentID json.RawMessage) {
 	}
 	b.mu.Unlock()
 	if request != nil {
+		if message["error"] != nil && request.reply == nil {
+			b.recordError("MCP request failed")
+		}
 		message["id"] = request.originalID
 		b.deliver(request, message)
 	}
@@ -706,12 +739,14 @@ func (b *backend) expire(now time.Time) {
 	}
 	b.mu.Unlock()
 	if expiredInitialize {
+		b.recordError("MCP initialization timed out")
 		// An unfinished initialize cannot be cancelled or safely retried on the
 		// same transport. A later connection must acquire a fresh backend.
 		b.close()
 		return
 	}
 	for _, request := range expired {
+		b.recordError("MCP request timed out")
 		b.deliver(request, wire.Error(request.originalID, -32001, "MCP request timed out; the operation may already have run and is not retried"))
 		b.cancelRequest(request, "agentcfg request timeout")
 	}

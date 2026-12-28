@@ -2,16 +2,17 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 )
 
 const (
-	pluginSchema   = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
-	mcpSchema      = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
-	originMarker   = ".agentcfg-origin.json"
-	maxConfigBytes = 1 << 20
+	pluginSchema    = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+	pluginSchemaV11 = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
+	mcpSchema       = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+	mcpSchemaV11    = "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
+	originMarker    = ".agentcfg-origin.json"
+	maxConfigBytes  = 1 << 20
 )
 
 type loader struct {
@@ -47,7 +48,7 @@ func Load(root string) (*Config, error) {
 		return nil, err
 	}
 	l.loadPlugins()
-	l.loadSkills(filepath.Join(l.agents, "skills"), "", l.agents, true)
+	l.loadSkills(filepath.Join(l.agents, "skills"), "", l.agents, false)
 	l.applyOverrides()
 	sort.Slice(l.config.Skills, func(i, j int) bool {
 		return l.config.Skills[i].Name < l.config.Skills[j].Name
@@ -69,17 +70,17 @@ func (l *loader) fault(source string, err error) {
 func (l *loader) loadCanonicalServers() error {
 	path := filepath.Join(l.agents, "mcp.json")
 	data, err := readBounded(path)
-	if os.IsNotExist(err) {
+	if missingSource(path, err) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	entries, err := serverDocument(data, false)
+	entries, err := serverDocument(data, "")
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	l.loadServerEntries(entries, path, "", "")
+	l.loadServerEntries(entries, path, PluginSummary{})
 	return nil
 }
 

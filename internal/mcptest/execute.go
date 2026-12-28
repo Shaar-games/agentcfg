@@ -1,6 +1,5 @@
-// Package mcptest checks configured MCP servers without contacting the network.
-// Stdio servers are exercised on pipes this process creates. Streamable HTTP
-// URLs are reported and left uncontacted.
+// Package mcptest exercises MCP servers on a dedicated, short-lived transport.
+// Testing a remote endpoint requires an explicit --network.
 package mcptest
 
 import (
@@ -9,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"agentcfg/internal/auth"
 	"agentcfg/internal/config"
+	"agentcfg/internal/upstream"
 	"agentcfg/internal/wire"
 )
 
@@ -31,13 +32,11 @@ const (
 	stepTools          = "tools/list"
 	stepCleanup        = "cleanup"
 
-	usageText = "usage: test <server> | test --all"
+	usageText = "usage: agentcfg test [--network] <server> | agentcfg test --all [--network]"
 )
 
 // Execute runs `test <server>` or `test --all` against canonical configuration
-// loaded from root. The step report is written to stdout. Child diagnostics
-// and load warnings go to stderr. A non-nil error means a tested server failed
-// a step other than local authentication. login_required is not an error.
+// loaded from root. Child output, URLs and remote errors may carry credentials.
 func Execute(ctx context.Context, root string, args []string, stdout, stderr io.Writer) error {
 	if stdout == nil {
 		stdout = io.Discard
@@ -48,36 +47,45 @@ func Execute(ctx context.Context, root string, args []string, stdout, stderr io.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	all, name, err := parseArgs(args)
-	if err != nil {
-		fmt.Fprintln(stderr, err.Error())
-		return err
+	networkFlag := slices.Index(args, "--network")
+	if networkFlag >= 0 {
+		args = slices.Delete(slices.Clone(args), networkFlag, networkFlag+1)
+	}
+	if len(args) != 1 || args[0] == "" || (args[0] != "--all" && strings.HasPrefix(args[0], "-")) {
+		return errors.New(usageText)
 	}
 	cfg, err := config.Load(root)
 	if err != nil {
-		fmt.Fprintf(stderr, "load configuration: %s\n", err.Error())
-		return err
+		return errors.New("cannot load configuration; run agentcfg validate")
 	}
-	for _, warning := range cfg.Warnings {
-		fmt.Fprintln(stderr, warning)
+	if len(cfg.Warnings) != 0 {
+		fmt.Fprintln(stderr, "configuration warnings; run agentcfg validate")
 	}
-	var servers []config.Server
-	if all {
-		servers = configuredServers(cfg)
-	} else if server, ok := cfg.Servers[name]; ok {
-		servers = []config.Server{server}
-	} else {
-		return failUnconfigured(stdout, cfg, name)
+	names := args
+	if args[0] == "--all" {
+		names = append(slices.Collect(maps.Keys(cfg.Servers)), cfg.InvalidServers...)
+		slices.Sort(names)
+		names = slices.Compact(names)
 	}
 
 	var failed []string
-	for _, server := range servers {
+	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			fmt.Fprintln(stdout, "FAIL")
 			return err
 		}
-		if testServer(ctx, root, server, stdout, stderr) {
-			failed = append(failed, server.Name)
+		server, ok := cfg.Servers[name]
+		if !ok {
+			reason := "server is not configured"
+			if slices.Contains(cfg.InvalidServers, name) {
+				reason = "invalid server definition; run agentcfg validate"
+			}
+			report(stdout, name, stepConfiguration, "FAIL", reason)
+			skip(stdout, name, "previous step failed", stepExecutable, stepAuthentication, stepStartup, stepTransport, stepInitialization, stepTools)
+			report(stdout, name, stepCleanup, "PASS", "no child process")
+			failed = append(failed, name)
+		} else if testServer(ctx, root, server, stdout, networkFlag >= 0) {
+			failed = append(failed, name)
 		}
 	}
 	if len(failed) > 0 {
@@ -88,87 +96,35 @@ func Execute(ctx context.Context, root string, args []string, stdout, stderr io.
 	return nil
 }
 
-func parseArgs(args []string) (all bool, name string, err error) {
-	if len(args) > 0 && args[0] == "test" {
-		args = args[1:]
-	}
-	switch {
-	case len(args) == 1 && args[0] == "--all":
-		return true, "", nil
-	case len(args) == 1 && args[0] != "" && !strings.HasPrefix(args[0], "-"):
-		return false, args[0], nil
-	default:
-		return false, "", errors.New(usageText)
-	}
-}
-
-func configuredServers(cfg *config.Config) []config.Server {
-	names := make([]string, 0, len(cfg.Servers))
-	for name := range cfg.Servers {
-		names = append(names, name)
-	}
-	sortStrings(names)
-	servers := make([]config.Server, 0, len(names))
-	for _, name := range names {
-		servers = append(servers, cfg.Servers[name])
-	}
-	return servers
-}
-
-func failUnconfigured(stdout io.Writer, cfg *config.Config, name string) error {
-	reason := "server is not configured"
-	needle := "server " + strconv.Quote(name) + ":"
-	for _, warning := range cfg.Warnings {
-		if strings.Contains(warning, needle) {
-			reason = warning
-			break
-		}
-	}
-	report(stdout, name, stepConfiguration, "FAIL", reason)
-	skip(stdout, name, "previous step failed", stepExecutable, stepAuthentication, stepStartup, stepTransport, stepInitialization, stepTools)
-	report(stdout, name, stepCleanup, "PASS", "no child process")
-	fmt.Fprintln(stdout, "FAIL")
-	return fmt.Errorf("server %q is not configured", name)
-}
-
 // testServer reports every step for one server. It returns true when a step
 // other than local authentication failed.
-func testServer(ctx context.Context, root string, server config.Server, stdout, stderr io.Writer) (failed bool) {
+func testServer(ctx context.Context, root string, server config.Server, stdout io.Writer, network bool) (failed bool) {
 	ctx, cancel := context.WithTimeout(ctx, serverTimeout)
 	defer cancel()
 
-	var child *session
+	var transport upstream.Transport
 	defer func() {
-		// Cleanup runs on every return, including a failed earlier step.
-		if err := child.shutdown(); err != nil {
-			report(stdout, server.Name, stepCleanup, "FAIL", err.Error())
-			failed = true
-			return
-		}
-		if child == nil {
+		if transport == nil {
 			report(stdout, server.Name, stepCleanup, "PASS", "no child process")
-			return
+		} else if err := transport.Close(); err != nil {
+			report(stdout, server.Name, stepCleanup, "FAIL", "could not close transport")
+			failed = true
+		} else {
+			report(stdout, server.Name, stepCleanup, "PASS", "")
 		}
-		report(stdout, server.Name, stepCleanup, "PASS", "")
 	}()
 
-	if err := validateConfiguration(server); err != nil {
-		report(stdout, server.Name, stepConfiguration, "FAIL", err.Error())
-		skip(stdout, server.Name, "previous step failed", stepExecutable, stepAuthentication, stepStartup, stepTransport, stepInitialization, stepTools)
-		return true
-	}
 	report(stdout, server.Name, stepConfiguration, "PASS", "")
 
-	command := ""
-	if kindOf(server) == kindHTTP {
+	remote := server.Type == "streamable-http"
+	if remote {
 		report(stdout, server.Name, stepExecutable, "SKIPPED", "no local executable")
-	} else if resolved, err := resolveExecutable(server.Command); err != nil {
-		report(stdout, server.Name, stepExecutable, "FAIL", err.Error())
+	} else if _, err := upstream.ResolveExecutable(server); err != nil {
+		report(stdout, server.Name, stepExecutable, "FAIL", "executable missing or inaccessible")
 		runAuthentication(ctx, root, server, stdout)
 		skip(stdout, server.Name, "previous step failed", stepStartup, stepTransport, stepInitialization, stepTools)
 		return true
 	} else {
-		command = resolved
 		report(stdout, server.Name, stepExecutable, "PASS", "")
 	}
 
@@ -176,52 +132,58 @@ func testServer(ctx context.Context, root string, server config.Server, stdout, 
 		skip(stdout, server.Name, "previous step failed", stepStartup, stepTransport, stepInitialization, stepTools)
 		return true
 	}
-	if kindOf(server) == kindHTTP {
-		reason := "HTTP URL not contacted: " + server.URL
+	if remote && !network {
+		reason := "HTTP URL not contacted (use --network)"
 		skip(stdout, server.Name, reason, stepStartup, stepTransport, stepInitialization, stepTools)
 		return false
 	}
 
-	started, err := startChild(ctx, cancel, server, command, stderr)
+	var err error
+	transport, err = upstream.StartWithOAuth(ctx, server, io.Discard, auth.Options{Home: root})
 	if err != nil {
-		report(stdout, server.Name, stepStartup, "FAIL", err.Error())
+		report(stdout, server.Name, stepStartup, "FAIL", "could not start MCP transport")
 		skip(stdout, server.Name, "previous step failed", stepTransport, stepInitialization, stepTools)
 		return true
 	}
-	child = started
 	report(stdout, server.Name, stepStartup, "PASS", "")
 
-	reader := wire.NewReader(child.stdout)
-	writer := wire.NewWriter(child.stdin)
-	if err := writer.Write(rpcRequest(1, "initialize", map[string]any{
+	if err := transport.Write(rpcRequest(1, "initialize", map[string]any{
 		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "agentcfg", "version": "dev"},
 	})); err != nil {
+		report(stdout, server.Name, stepTransport, "FAIL", "could not send initialize")
+		skip(stdout, server.Name, "previous step failed", stepInitialization, stepTools)
+		return true
+	}
+	result, err := readResult(ctx, transport, 1)
+	if remote && err != nil && !errors.Is(err, errMethodNotFound) {
 		report(stdout, server.Name, stepTransport, "FAIL", err.Error())
 		skip(stdout, server.Name, "previous step failed", stepInitialization, stepTools)
 		return true
 	}
 	report(stdout, server.Name, stepTransport, "PASS", "")
-
-	if _, err := readResult(ctx, reader, 1); err != nil {
-		report(stdout, server.Name, stepInitialization, "FAIL", err.Error())
-		skip(stdout, server.Name, "previous step failed", stepTools)
-		return true
-	}
-	if err := writer.Write(wire.Notification("notifications/initialized", map[string]any{})); err != nil {
+	meta, err := initialize(ctx, transport, result, err)
+	if err != nil {
 		report(stdout, server.Name, stepInitialization, "FAIL", err.Error())
 		skip(stdout, server.Name, "previous step failed", stepTools)
 		return true
 	}
 	report(stdout, server.Name, stepInitialization, "PASS", "")
 
-	if err := writer.Write(rpcRequest(2, "tools/list", map[string]any{})); err != nil {
+	if err := transport.Write(rpcRequest(3, "tools/list", meta)); err != nil {
+		report(stdout, server.Name, stepTools, "FAIL", "could not send tools/list")
+		return true
+	}
+	result, err = readResult(ctx, transport, 3)
+	if err != nil {
 		report(stdout, server.Name, stepTools, "FAIL", err.Error())
 		return true
 	}
-	if _, err := readResult(ctx, reader, 2); err != nil {
-		report(stdout, server.Name, stepTools, "FAIL", err.Error())
+	type tool struct{ Name string }
+	var list struct{ Tools []tool }
+	if json.Unmarshal(result, &list) != nil || list.Tools == nil || slices.Contains(list.Tools, tool{}) {
+		report(stdout, server.Name, stepTools, "FAIL", "missing or invalid tools array")
 		return true
 	}
 	report(stdout, server.Name, stepTools, "PASS", "")
@@ -250,12 +212,48 @@ func runAuthentication(ctx context.Context, root string, server config.Server, s
 	return false
 }
 
-func readResult(ctx context.Context, reader *wire.Reader, id int) (wire.Message, error) {
+var errMethodNotFound = errors.New("JSON-RPC method not found")
+
+func initialize(ctx context.Context, transport upstream.Transport, result json.RawMessage, err error) (map[string]any, error) {
+	if errors.Is(err, errMethodNotFound) {
+		// Stateless servers have no initialize handshake. Only probe after an
+		// explicit rejection, never in response to a transport failure.
+		params := map[string]any{"_meta": map[string]any{
+			"io.modelcontextprotocol/protocolVersion":    wire.ModernProtocolVersion,
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		}}
+		if err := transport.Write(rpcRequest(2, "server/discover", params)); err != nil {
+			return nil, errors.New("could not send server/discover")
+		}
+		discovery, err := readResult(ctx, transport, 2)
+		if err != nil {
+			return nil, err
+		}
+		supported, err := wire.SupportsModern(discovery)
+		if err != nil || !supported {
+			return nil, errors.New("incompatible MCP discovery response")
+		}
+		return params, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var response struct{ ProtocolVersion string }
+	if json.Unmarshal(result, &response) != nil || !slices.Contains([]string{"2024-11-05", "2025-03-26", "2025-06-18", protocolVersion}, response.ProtocolVersion) {
+		return nil, errors.New("missing or unsupported MCP protocol version")
+	}
+	if err := transport.Write(wire.Notification("notifications/initialized", map[string]any{})); err != nil {
+		return nil, errors.New("could not send initialized notification")
+	}
+	return map[string]any{}, nil
+}
+
+func readResult(ctx context.Context, transport upstream.Transport, id int) (json.RawMessage, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		message, err := reader.Read()
+		message, err := transport.Read()
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
@@ -263,35 +261,41 @@ func readResult(ctx context.Context, reader *wire.Reader, id int) (wire.Message,
 			if errors.Is(err, io.EOF) {
 				return nil, errors.New("process closed its output")
 			}
-			return nil, err
+			return nil, errors.New("invalid or unreadable MCP response")
 		}
 		if !message.HasID() {
 			continue
 		}
-		if err := validateResult(message, id); err != nil {
-			return nil, err
+		if message.Method() != "" {
+			reply := wire.Error(message.ID(), -32601, "method not found")
+			if message.Method() == "ping" {
+				reply = wire.Result(message.ID(), map[string]any{})
+			}
+			if err := transport.Write(reply); err != nil {
+				return nil, errors.New("could not send MCP callback response")
+			}
+			continue
 		}
-		return message, nil
+		var got int
+		if json.Unmarshal(message.ID(), &got) != nil || got != id {
+			return nil, errors.New("JSON-RPC response id mismatch")
+		}
+		if raw := message["error"]; len(raw) > 0 && string(raw) != "null" {
+			var failure struct{ Code int }
+			if json.Unmarshal(raw, &failure) != nil {
+				return nil, errors.New("invalid JSON-RPC error")
+			}
+			if failure.Code == -32601 {
+				return nil, errMethodNotFound
+			}
+			return nil, fmt.Errorf("JSON-RPC error %d", failure.Code)
+		}
+		raw := message["result"]
+		if len(raw) == 0 || string(raw) == "null" {
+			return nil, errors.New("JSON-RPC response missing result")
+		}
+		return raw, nil
 	}
-}
-
-func validateResult(message wire.Message, id int) error {
-	if raw := message["error"]; len(raw) > 0 && string(raw) != "null" {
-		return fmt.Errorf("JSON-RPC error: %s", oneLine(string(raw)))
-	}
-	raw := message["result"]
-	if len(raw) == 0 || string(raw) == "null" {
-		return errors.New("JSON-RPC response missing result")
-	}
-	var value any
-	if json.Unmarshal(message.ID(), &value) != nil {
-		return errors.New("JSON-RPC response id is invalid")
-	}
-	number, ok := value.(float64)
-	if !ok || number != float64(id) {
-		return fmt.Errorf("JSON-RPC response id %s does not match %d", oneLine(string(message.ID())), id)
-	}
-	return nil
 }
 
 func rpcRequest(id int, method string, params any) wire.Message {

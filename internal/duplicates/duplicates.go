@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 
+	"agentcfg/internal/bootstrap"
 	"agentcfg/internal/config"
 )
 
@@ -44,9 +45,17 @@ func Execute(ctx context.Context, root string, args []string, stdout, stderr io.
 		return err
 	}
 
+	scan := bootstrap.DiscoverServers
+	if opts.skills {
+		scan = bootstrap.Discover
+	}
+	native, err := scan(cfg.Root)
+	if err != nil {
+		return err
+	}
 	var report strings.Builder
 	if opts.skills {
-		section, err := skillSection(ctx, cfg)
+		section, err := skillSection(ctx, cfg, native)
 		if err != nil {
 			return err
 		}
@@ -56,7 +65,7 @@ func Execute(ctx context.Context, root string, args []string, stdout, stderr io.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		report.WriteString(mcpSection(cfg))
+		report.WriteString(mcpSection(cfg, native))
 	}
 	_, err = io.WriteString(stdout, report.String())
 	return err

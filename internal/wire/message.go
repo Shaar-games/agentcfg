@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 )
 
@@ -16,6 +17,17 @@ const MaxFrameSize = 32 << 20
 // ModernProtocolVersion is the request-scoped MCP revision introduced in 2026.
 // It has no initialize handshake or transport-level HTTP session.
 const ModernProtocolVersion = "2026-07-28"
+
+// SupportsModern keeps discovery and legacy fallback in sync across transports.
+func SupportsModern(result json.RawMessage) (bool, error) {
+	var advertised struct {
+		SupportedVersions []string `json:"supportedVersions"`
+	}
+	if err := json.Unmarshal(result, &advertised); err != nil {
+		return false, err
+	}
+	return slices.Contains(advertised.SupportedVersions, ModernProtocolVersion), nil
+}
 
 // Message keeps unknown MCP fields intact when request IDs are rewritten.
 type Message map[string]json.RawMessage

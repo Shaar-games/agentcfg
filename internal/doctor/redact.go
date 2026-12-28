@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"agentcfg/internal/config"
 )
 
 const redactedValue = "[redacted]"
@@ -31,39 +33,19 @@ func secretKey(key string) bool {
 
 func redactString(value string) string {
 	value = bearerPattern.ReplaceAllString(value, "Bearer "+redactedValue)
-	return urlPattern.ReplaceAllStringFunc(value, func(match string) string {
-		trimmed := strings.TrimRight(match, ".,;)]}\"'")
-		return redactURL(trimmed) + match[len(trimmed):]
-	})
+	return urlPattern.ReplaceAllStringFunc(value, redactURL)
 }
 
-// redactURL removes userinfo and secret query values. A URL that cannot be
-// parsed is returned unchanged so this helper can be reapplied safely.
+// A token can occur in any path segment, query parameter or fragment.
 func redactURL(raw string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.Scheme == "" {
+		return redactedValue
+	}
+	if config.SupportedPluginSchema(raw) {
 		return raw
 	}
-	hadUser := parsed.User != nil
-	parsed.User = nil
-	if query := parsed.Query(); len(query) > 0 {
-		for key, values := range query {
-			for i, value := range values {
-				if secretKey(key) {
-					values[i] = redactedValue
-					continue
-				}
-				values[i] = bearerPattern.ReplaceAllString(value, "Bearer "+redactedValue)
-			}
-			query[key] = values
-		}
-		parsed.RawQuery = query.Encode()
-	}
-	rendered := parsed.String()
-	if hadUser {
-		rendered = strings.Replace(rendered, "://", "://"+redactedValue+"@", 1)
-	}
-	return bearerPattern.ReplaceAllString(rendered, "Bearer "+redactedValue)
+	return u.Scheme + "://" + u.Host + "/" + redactedValue
 }
 
 func urlHost(raw string) string {
@@ -77,50 +59,12 @@ func urlHost(raw string) string {
 	return parsed.Hostname()
 }
 
-func proxyHost(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
-	}
-	return urlHost(raw)
-}
-
-// safeNoProxy prints a host list. Entries that look like URLs keep only the host.
-func safeNoProxy(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if strings.Contains(part, "@") || strings.Contains(part, "://") {
-			host := proxyHost(part)
-			if host == "" {
-				out = append(out, redactedValue)
-				continue
-			}
-			out = append(out, host)
-			continue
-		}
-		out = append(out, part)
-	}
-	return strings.Join(out, ",")
-}
-
 type pair struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
 }
 
-func redactMap(values map[string]string, clean func(string) string) []pair {
+func redactMap(values map[string]string) []pair {
 	if len(values) == 0 {
 		return nil
 	}
@@ -131,11 +75,7 @@ func redactMap(values map[string]string, clean func(string) string) []pair {
 	sort.Strings(keys)
 	out := make([]pair, 0, len(keys))
 	for _, key := range keys {
-		value := redactedValue
-		if !secretKey(key) {
-			value = clean(values[key])
-		}
-		out = append(out, pair{Name: key, Value: value})
+		out = append(out, pair{Name: key, Value: redactedValue})
 	}
 	return out
 }

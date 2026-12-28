@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"agentcfg/internal/fsstate"
 )
 
 func sharedSource(a, b string) (string, bool) {
@@ -70,7 +72,7 @@ func under(root, relative, path string) bool {
 }
 
 func readPluginName(dir string) string {
-	data, err := os.ReadFile(filepath.Join(dir, "plugin.json"))
+	data, err := fsstate.ReadFile(filepath.Join(dir, "plugin.json"), "", 1<<20)
 	if err != nil {
 		return filepath.Base(dir)
 	}

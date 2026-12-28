@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"agentcfg/internal/pathutil"
 )
 
 var commitHash = regexp.MustCompile(`^[0-9a-f]{40}$|^[0-9a-f]{64}$`)
@@ -77,7 +79,9 @@ func (g gitCLI) run(ctx context.Context, dir string, args ...string) (string, er
 func gitEnv() []string {
 	out := make([]string, 0, len(os.Environ())+2)
 	for _, entry := range os.Environ() {
-		if strings.HasPrefix(entry, "GIT_TERMINAL_PROMPT=") || strings.HasPrefix(entry, "GCM_INTERACTIVE=") {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE":
 			continue
 		}
 		out = append(out, entry)
@@ -107,12 +111,32 @@ func (g gitCLI) checkout(ctx context.Context, dir, hash string) error {
 	return err
 }
 
-func (g gitCLI) reset(ctx context.Context, dir, hash string) error {
-	if _, err := normalizeHash(hash); err != nil {
+func (g gitCLI) checkManaged(ctx context.Context, dir string, rec record) error {
+	for _, path := range []string{dir, filepath.Join(dir, ".git")} {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || pathutil.IsRedirected(info) {
+			return fmt.Errorf("refusing to modify %s: expected a managed clone", rec.Name)
+		}
+	}
+	head, err := g.head(ctx, dir)
+	if err != nil {
 		return err
 	}
-	_, err := g.run(ctx, dir, "reset", "--hard", hash)
-	return err
+	origin, err := g.run(ctx, dir, "config", "--get", "remote.origin.url")
+	if err != nil {
+		return err
+	}
+	if head != rec.Commit || filepath.ToSlash(origin) != filepath.ToSlash(rec.URL) {
+		return fmt.Errorf("refusing to modify %s: HEAD or origin has changed", rec.Name)
+	}
+	status, err := g.run(ctx, dir, "status", "--porcelain", "--ignored", "--untracked-files=normal")
+	if err != nil {
+		return err
+	}
+	if status != "" {
+		return fmt.Errorf("refusing to modify %s: local changes found", rec.Name)
+	}
+	return nil
 }
 
 func (g gitCLI) fetch(ctx context.Context, dir string) error {
@@ -200,13 +224,14 @@ func validateGitSource(raw string) (gitSource, error) {
 	if strings.TrimSpace(raw) == "" {
 		return gitSource{}, errors.New("git url is empty")
 	}
-	if unsafeText(raw) {
+	remoteURL := strings.Contains(raw, "://") || strings.HasPrefix(raw, "git@")
+	if hasControl(raw) || remoteURL && unsafeText(raw) {
 		return gitSource{}, errors.New("git url contains whitespace or control characters")
 	}
 	if strings.HasPrefix(raw, "-") {
 		return gitSource{}, errors.New("git url must not start with '-'")
 	}
-	if strings.Contains(raw, "://") || strings.HasPrefix(raw, "git@") {
+	if remoteURL {
 		remote, err := validateRemoteURL(raw)
 		if err != nil {
 			return gitSource{}, err

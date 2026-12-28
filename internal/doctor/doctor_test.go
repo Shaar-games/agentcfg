@@ -21,13 +21,13 @@ import (
 )
 
 func TestDoctorLocalReportDoesNotDialOrWrite(t *testing.T) {
-	unsetOAuthKey(t)
+	t.Setenv("AGENTCFG_OAUTH_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	clearProxyEnv(t)
 	var hits atomic.Int32
 	var sawAuth atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		if r.Header.Get("Authorization") != "" || r.Header.Get("Proxy-Authorization") != "" {
+		if r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" || r.Header.Get("Proxy-Authorization") != "" {
 			sawAuth.Store(true)
 		}
 		_, _ = w.Write([]byte("BODYSECRETVALUE"))
@@ -40,7 +40,7 @@ func TestDoctorLocalReportDoesNotDialOrWrite(t *testing.T) {
 		"mcpServers": {
 			"local": {
 				"command": "node",
-				"args": ["--note", "Bearer SUPERSECRETVALUE"],
+				"args": ["--api-key=ARGSECRET", "--token", "ARGSECRET", "ARGSECRET", "Bearer SUPERSECRETVALUE"],
 				"env": {
 					"COLOR": "PLAINENVVALUE",
 					"API_KEY": "SUPERSECRETVALUE",
@@ -107,8 +107,8 @@ func TestDoctorLocalReportDoesNotDialOrWrite(t *testing.T) {
 	if hits.Load() != 0 {
 		t.Fatal("report contacted a server")
 	}
-	forbid(t, "report", report, "SUPERSECRETVALUE", "leakuser", "BODYSECRETVALUE")
-	for _, part := range []string{redactedValue, "PLAINENVVALUE", "HEADERVALUEUNIQUE", "LOGIN REQUIRED", "AgentCFG Doctor"} {
+	forbid(t, "report", report, "SUPERSECRETVALUE", "leakuser", "BODYSECRETVALUE", "ARGSECRET", "PLAINENVVALUE", "HEADERVALUEUNIQUE")
+	for _, part := range []string{redactedValue, "LOGIN REQUIRED", "AgentCFG Doctor"} {
 		if !strings.Contains(report, part) {
 			t.Fatalf("report missing %q\n%s", part, report)
 		}
@@ -124,8 +124,8 @@ func TestDoctorLocalReportDoesNotDialOrWrite(t *testing.T) {
 	if !strings.HasPrefix(strings.TrimSpace(text), "{") {
 		t.Fatal(text)
 	}
-	forbid(t, "json", text, "SUPERSECRETVALUE", "leakuser", "BODYSECRETVALUE")
-	for _, part := range []string{`"configuration"`, `"runtime"`, `"servers"`, `"suggestedActions"`, `"pluginFaults"`, "PLAINENVVALUE", redactedValue, "LOGIN REQUIRED"} {
+	forbid(t, "json", text, "SUPERSECRETVALUE", "leakuser", "BODYSECRETVALUE", "ARGSECRET", "PLAINENVVALUE", "HEADERVALUEUNIQUE")
+	for _, part := range []string{`"configuration"`, `"runtime"`, `"servers"`, `"suggestedActions"`, `"pluginFaults"`, redactedValue, "LOGIN REQUIRED"} {
 		if !strings.Contains(text, part) {
 			t.Fatalf("json missing %q\n%s", part, text)
 		}
@@ -182,7 +182,7 @@ func TestDoctorLocalReportDoesNotDialOrWrite(t *testing.T) {
 	if !strings.Contains(network, "detached process environment was not observed") {
 		t.Fatal(network)
 	}
-	forbid(t, "network", network+"\n"+networkErr, "SUPERSECRETVALUE", "leakuser", "BODYSECRETVALUE")
+	forbid(t, "network", network+"\n"+networkErr, "SUPERSECRETVALUE", "leakuser", "BODYSECRETVALUE", "ARGSECRET", "PLAINENVVALUE", "HEADERVALUEUNIQUE")
 
 	probed, probedErr, err := runDoctor(t, root, "network", "--server", "remote")
 	if err != nil {
@@ -194,7 +194,7 @@ func TestDoctorLocalReportDoesNotDialOrWrite(t *testing.T) {
 	if !strings.Contains(probed, "probe remote: ok") {
 		t.Fatal(probed)
 	}
-	forbid(t, "probe", probed+"\n"+probedErr, "SUPERSECRETVALUE", "leakuser", "BODYSECRETVALUE")
+	forbid(t, "probe", probed+"\n"+probedErr, "SUPERSECRETVALUE", "leakuser", "BODYSECRETVALUE", "ARGSECRET", "PLAINENVVALUE", "HEADERVALUEUNIQUE")
 }
 
 func TestDoctorUsageAndUnreadableConfig(t *testing.T) {
@@ -230,7 +230,7 @@ func TestDoctorUsageAndUnreadableConfig(t *testing.T) {
 func TestDoctorPlanFailureIsAFinding(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, ".agentcfg", "mcp.json"), `{"mcpServers":{"local":{"command":"node"}}}`)
-	writeFile(t, filepath.Join(root, ".agentcfg", "sync-project.json"), "{")
+	writeFile(t, filepath.Join(root, ".agentcfg", "sync-user.json"), "{")
 	stdout, stderr, err := runDoctor(t, root, "--report")
 	if err != nil {
 		t.Fatal(err)
@@ -256,6 +256,29 @@ func TestDoctorCancelledContext(t *testing.T) {
 	}
 	if stdout.Len() != 0 {
 		t.Fatal(stdout.String())
+	}
+}
+
+func TestDoctorDistinguishesUnavailableAndDisabledServers(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, ".agentcfg", "mcp.json"), `{"mcpServers":{
+		"broken":{"command":""},
+		"absent":{"command":"does-not-exist-agentcfg-test"},
+		"remote":{"url":"https://example.invalid/mcp"}
+	}}`)
+	writeFile(t, filepath.Join(root, ".agentcfg", "agentcfg.json"), `{"harnesses":["codex"]}`)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--server", "broken"}, "INVALID CONFIGURATION"},
+		{[]string{"--server", "absent"}, "EXECUTABLE UNAVAILABLE"},
+		{[]string{"network", "--server", "remote", "--harness", "cursor"}, "NOT ENABLED"},
+	} {
+		out, _, err := runDoctor(t, root, tc.args...)
+		if err != nil || !strings.Contains(out, tc.want) {
+			t.Fatalf("%v: %v %s", tc.args, err, out)
+		}
 	}
 }
 
@@ -320,8 +343,13 @@ func TestRedactSecrets(t *testing.T) {
 	if strings.Contains(got, "SUPERSECRETVALUE") || strings.Contains(got, "leakuser") {
 		t.Fatal(got)
 	}
-	if !strings.Contains(got, "127.0.0.1:9") || !strings.Contains(got, redactedValue) || !strings.Contains(got, "keep=yes") {
+	if !strings.Contains(got, "127.0.0.1:9") || !strings.Contains(got, redactedValue) || strings.Contains(got, "keep=yes") {
 		t.Fatal(got)
+	}
+	for _, secretURL := range []string{"https://example.test/PRIVATE?code=PRIVATE#PRIVATE", "https://user:PRIVATE@%zz"} {
+		if strings.Contains(redactString(secretURL), "PRIVATE") {
+			t.Fatal("URL secret escaped redaction")
+		}
 	}
 	got = redactString("note Bearer SUPERSECRETVALUE end")
 	if strings.Contains(got, "SUPERSECRETVALUE") || !strings.Contains(got, "Bearer "+redactedValue) {
@@ -426,19 +454,4 @@ func clearProxyEnv(t *testing.T) {
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"} {
 		t.Setenv(key, "")
 	}
-}
-
-func unsetOAuthKey(t *testing.T) {
-	t.Helper()
-	previous, existed := os.LookupEnv("AGENTCFG_OAUTH_KEY")
-	if err := os.Unsetenv("AGENTCFG_OAUTH_KEY"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if existed {
-			_ = os.Setenv("AGENTCFG_OAUTH_KEY", previous)
-		} else {
-			_ = os.Unsetenv("AGENTCFG_OAUTH_KEY")
-		}
-	})
 }

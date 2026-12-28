@@ -3,16 +3,15 @@ package duplicates
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"agentcfg/internal/bootstrap"
 	"agentcfg/internal/config"
+	"agentcfg/internal/fsstate"
 
 	"gopkg.in/yaml.v3"
 )
@@ -25,10 +24,15 @@ type skillDir struct {
 	Canonical bool
 }
 
-func skillSection(ctx context.Context, cfg *config.Config) (string, error) {
+func skillSection(ctx context.Context, cfg *config.Config, native *bootstrap.Plan) (string, error) {
 	skills, err := discoverSkills(ctx, cfg)
 	if err != nil {
 		return "", err
+	}
+	for _, entry := range native.Skills {
+		if under(cfg.Root, ".twg", entry.Source) && !hasSkillPath(skills, entry.Source) {
+			skills = append(skills, skillDir{Leaf: filepath.Base(entry.Source), Manifest: manifestName(entry.Source), Path: entry.Source})
+		}
 	}
 	pairs := relatedPairs(skills)
 	var b strings.Builder
@@ -45,7 +49,7 @@ func skillSection(ctx context.Context, cfg *config.Config) (string, error) {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		writeSkillPair(&b, cfg.Root, pair, trees)
+		writeSkillPair(ctx, &b, cfg.Root, pair, trees)
 	}
 	return b.String(), nil
 }
@@ -84,7 +88,7 @@ func relatedSkill(a, b skillDir) bool {
 	return a.Manifest != "" && a.Manifest == b.Manifest
 }
 
-func writeSkillPair(b *strings.Builder, root string, pair skillPair, trees map[string]treeResult) {
+func writeSkillPair(ctx context.Context, b *strings.Builder, root string, pair skillPair, trees map[string]treeResult) {
 	fmt.Fprintf(b, "skill %s\n", pairTitle(pair))
 	fmt.Fprintf(b, "  path: %s\n", pair.A.Path)
 	fmt.Fprintf(b, "  path: %s\n", pair.B.Path)
@@ -92,16 +96,21 @@ func writeSkillPair(b *strings.Builder, root string, pair skillPair, trees map[s
 		fmt.Fprintf(b, "  recommendation: these paths already share one source (resolved %s)\n", resolved)
 		return
 	}
-	left := cachedTree(trees, pair.A.Path)
-	right := cachedTree(trees, pair.B.Path)
-	identical := left.err == nil && right.err == nil && sameTree(left.files, right.files)
+	left := cachedTree(ctx, trees, pair.A.Path)
+	right := cachedTree(ctx, trees, pair.B.Path)
+	identical := left.err == nil && right.err == nil && left.snapshot.Content == right.snapshot.Content
 	if identical {
 		b.WriteString("  recommendation: keep a single source; the file trees are byte-identical\n")
 	}
-	if recommendMigrate(root, pair.A, pair.B) {
+	if under(root, ".twg", pair.A.Path) || under(root, ".twg", pair.B.Path) {
+		b.WriteString("  recommendation: leave the copy under .twg managed by TWG and exclude the redundant AgentCFG destination\n")
+	} else if recommendMigrate(root, pair.A, pair.B) {
 		plugin := pluginSide(root, pair)
 		if plugin.Plugin != "" {
 			fmt.Fprintf(b, "  recommendation: migrate to the plugin copy under .agentcfg/plugins (plugin %s)\n", plugin.Plugin)
+			if identical && config.ValidPluginName(plugin.Plugin) {
+				fmt.Fprintf(b, "  command: agentcfg plugin migrate %s\n", plugin.Plugin)
+			}
 		} else {
 			b.WriteString("  recommendation: migrate to the plugin copy under .agentcfg/plugins\n")
 		}
@@ -112,8 +121,8 @@ func writeSkillPair(b *strings.Builder, root string, pair skillPair, trees map[s
 	if left.err != nil || right.err != nil {
 		fmt.Fprintf(b, "  recommendation: could not compare file trees: %s / %s\n", errText(left.err), errText(right.err))
 	}
-	aFile, aErr := os.ReadFile(filepath.Join(pair.A.Path, "SKILL.md"))
-	bFile, bErr := os.ReadFile(filepath.Join(pair.B.Path, "SKILL.md"))
+	aFile, aErr := fsstate.ReadFile(filepath.Join(pair.A.Path, "SKILL.md"), "", 1<<20)
+	bFile, bErr := fsstate.ReadFile(filepath.Join(pair.B.Path, "SKILL.md"), "", 1<<20)
 	if aErr != nil || bErr != nil {
 		fmt.Fprintf(b, "  recommendation: could not read SKILL.md: %s / %s\n", errText(aErr), errText(bErr))
 		return
@@ -121,7 +130,7 @@ func writeSkillPair(b *strings.Builder, root string, pair skillPair, trees map[s
 	if bytes.Equal(aFile, bFile) {
 		if left.err == nil && right.err == nil {
 			b.WriteString("  recommendation: SKILL.md matches; other files in the skill directories differ\n")
-			for _, rel := range changedFiles(left.files, right.files) {
+			for _, rel := range changedFiles(left.snapshot.Files, right.snapshot.Files) {
 				fmt.Fprintf(b, "  other file: %s\n", rel)
 			}
 		}
@@ -134,7 +143,7 @@ func writeSkillPair(b *strings.Builder, root string, pair skillPair, trees map[s
 		fmt.Fprintf(b, "  %s\n", line)
 	}
 	if left.err == nil && right.err == nil {
-		for _, rel := range withoutSkill(changedFiles(left.files, right.files)) {
+		for _, rel := range withoutSkill(changedFiles(left.snapshot.Files, right.snapshot.Files)) {
 			fmt.Fprintf(b, "  other file: %s\n", rel)
 		}
 	}
@@ -179,99 +188,28 @@ func errText(err error) string {
 }
 
 type treeResult struct {
-	files map[string]string
-	err   error
+	snapshot *fsstate.Snapshot
+	err      error
 }
 
-func cachedTree(cache map[string]treeResult, path string) treeResult {
+func cachedTree(ctx context.Context, cache map[string]treeResult, path string) treeResult {
 	if result, ok := cache[path]; ok {
 		return result
 	}
-	files, err := treeFiles(path)
-	result := treeResult{files: files, err: err}
+	root, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return treeResult{err: err}
+	}
+	snapshot, err := fsstate.Capture(root, fsstate.Options{Context: ctx})
+	if err == nil {
+		for _, dir := range snapshot.Directories {
+			snapshot.Files[filepath.ToSlash(dir)] = "dir"
+		}
+	}
+	result := treeResult{snapshot, err}
 	cache[path] = result
 	return result
 }
-
-func treeFiles(path string) (map[string]string, error) {
-	root := path
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		root = resolved
-	}
-	files := map[string]string{}
-	err := filepath.WalkDir(root, func(current string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if len(files) > 10000 {
-			return fmt.Errorf("skill tree exceeds entry limit")
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, current)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if rel == "." {
-			return nil
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(current)
-			if err != nil {
-				return err
-			}
-			files[rel] = "link:" + target
-			return nil
-		}
-		if entry.IsDir() {
-			files[rel] = "dir"
-			return nil
-		}
-		if !info.Mode().IsRegular() {
-			files[rel] = "other"
-			return nil
-		}
-		sum, err := hashFile(current)
-		if err != nil {
-			return err
-		}
-		files[rel] = sum
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return files, nil
-}
-
-func hashFile(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	digest := sha256.New()
-	if _, err = io.Copy(digest, file); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(digest.Sum(nil)), nil
-}
-
-func sameTree(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for key, value := range a {
-		if b[key] != value {
-			return false
-		}
-	}
-	return true
-}
-
 func changedFiles(a, b map[string]string) []string {
 	seen := map[string]struct{}{}
 	for key, value := range a {
@@ -413,7 +351,7 @@ func isSkillDir(path string) bool {
 }
 
 func manifestName(dir string) string {
-	data, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+	data, err := fsstate.ReadFile(filepath.Join(dir, "SKILL.md"), "", 1<<20)
 	if err != nil {
 		return ""
 	}

@@ -13,7 +13,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"agentcfg/internal/bootstrap"
 	"agentcfg/internal/config"
+	"agentcfg/internal/pathutil"
+	"agentcfg/internal/syncer"
 )
 
 // Execute prints the provenance of one skill or MCP server.
@@ -121,15 +124,25 @@ func explainSkill(cfg *config.Config, name, requested string, stdout io.Writer) 
 	fmt.Fprintf(&report, "Source: %s\n", source)
 	writePlugin(&report, plugin)
 	fmt.Fprintf(&report, "Installation: %s\n", installationOf(plugin, skill.Path))
-	fmt.Fprintf(&report, "Source path: %s\n", skill.Path)
-	writeDestinations(&report, cfg.Settings.Harnesses, skill.Harnesses, requested)
+	writeSourcePath(&report, skill.Path)
+	writeDestinations(&report, cfg.Settings.Harnesses, skill.Harnesses, requested, skillDestinations(cfg.Root, skill))
 	_, err := io.WriteString(stdout, report.String())
 	return err
 }
 
 func explainMCP(cfg *config.Config, name, requested string, stdout io.Writer) error {
+	var providers strings.Builder
+	for _, provider := range bootstrap.NativePluginServers(cfg.Root) {
+		if provider.Name == name && (requested == "" || requested == provider.Harness) {
+			fmt.Fprintf(&providers, "Native plugin: %s %s (%s)\n", provider.Harness, provider.Plugin, provider.Source)
+		}
+	}
 	server, ok := cfg.Servers[name]
 	if !ok {
+		if providers.Len() > 0 {
+			_, err := fmt.Fprintf(stdout, "MCP: %s\nSource: native plugin\n%s", name, providers.String())
+			return err
+		}
 		return fmt.Errorf("unknown MCP server %q", name)
 	}
 	plugin := matchPlugin(cfg.Plugins, server.Source)
@@ -144,11 +157,12 @@ func explainMCP(cfg *config.Config, name, requested string, stdout io.Writer) er
 	fmt.Fprintf(&report, "Sharing: %s\n", server.Sharing)
 	writePlugin(&report, plugin)
 	fmt.Fprintf(&report, "Installation: %s\n", installationOf(plugin, server.Source))
-	fmt.Fprintf(&report, "Source path: %s\n", server.Source)
+	writeSourcePath(&report, server.Source)
 	if host := endpointHost(server.URL); host != "" {
 		fmt.Fprintf(&report, "Host: %s\n", host)
 	}
-	writeDestinations(&report, cfg.Settings.Harnesses, server.Harnesses, requested)
+	writeDestinations(&report, cfg.Settings.Harnesses, server.Harnesses, requested, serverDestinations(cfg.Root, server.Name))
+	report.WriteString(providers.String())
 	if requested != "" && !config.Allows(server.Harnesses, requested) {
 		fmt.Fprintf(&report, "Absent from %s: harness filter\n", requested)
 	}
@@ -157,12 +171,25 @@ func explainMCP(cfg *config.Config, name, requested string, stdout io.Writer) er
 }
 
 func findSkill(cfg *config.Config, name string) (config.Skill, bool) {
+	var match config.Skill
+	count := 0
 	for _, skill := range cfg.Skills {
 		if skill.Name == name {
 			return skill, true
 		}
+		if filepath.Base(skill.Path) == name {
+			match = skill
+			count++
+		}
 	}
-	return config.Skill{}, false
+	return match, count == 1
+}
+
+func writeSourcePath(report *strings.Builder, path string) {
+	fmt.Fprintf(report, "Source path: %s\n", path)
+	if resolved, err := pathutil.Resolve(path); err == nil && resolved != path {
+		fmt.Fprintf(report, "Resolved source: %s\n", resolved)
+	}
 }
 
 // matchPlugin returns the plugin whose path contains path. The longest lexical
@@ -230,13 +257,86 @@ func writePlugin(report *strings.Builder, plugin *config.PluginSummary) {
 	fmt.Fprintf(report, "Version: %s\n", plugin.Version)
 }
 
-func writeDestinations(report *strings.Builder, enabled, filter []string, requested string) {
+func skillDestinations(home string, skill config.Skill) map[string]string {
+	states := map[string]string{}
+	source, err := pathutil.Resolve(skill.Path)
+	if err != nil {
+		return states
+	}
+	var sourceHash string
+	for harness, path := range syncer.UserSkillPaths(home, skill) {
+		target, err := pathutil.Resolve(path)
+		switch {
+		case os.IsNotExist(err):
+			continue
+		case err != nil:
+			states[harness] = "Unknown"
+		case target == source:
+			states[harness] = "Installed"
+		default:
+			if sourceHash == "" {
+				sourceHash, err = syncer.SkillTreeSHA256(source)
+			}
+			targetHash, targetErr := syncer.SkillTreeSHA256(target)
+			switch {
+			case err != nil || targetErr != nil:
+				states[harness] = "Unknown"
+			case targetHash == sourceHash:
+				states[harness] = "Installed"
+			default:
+				states[harness] = "Different content"
+			}
+		}
+	}
+	return states
+}
+
+func serverDestinations(home, name string) map[string]string {
+	states := map[string]string{}
+	native, err := bootstrap.DiscoverServers(home)
+	if err != nil {
+		return nil
+	}
+	for _, candidate := range native.Servers {
+		if candidate.NativeName == name {
+			for _, origin := range candidate.Origins {
+				if origin.Inactive {
+					states[origin.Harness] = "Disabled"
+				} else {
+					states[origin.Harness] = "Native provider"
+				}
+			}
+		}
+	}
+	for _, warning := range native.Warnings {
+		if warning.Server != name {
+			continue
+		}
+		switch warning.Kind {
+		case bootstrap.WarningManagedProxy:
+			states[warning.Harness] = "Installed"
+		case bootstrap.WarningInactive:
+			states[warning.Harness] = "Disabled"
+		case bootstrap.WarningAdvisory:
+		default:
+			states[warning.Harness] = "Unknown"
+		}
+	}
+	return states
+}
+
+func writeDestinations(report *strings.Builder, enabled, filter []string, requested string, actual map[string]string) {
 	fmt.Fprintf(report, "Destinations:\n")
 	marked := false
 	for _, harness := range enabled {
 		state := "Not selected"
 		if config.Allows(filter, harness) {
-			state = "Installed"
+			state = actual[harness]
+			if actual == nil {
+				state = "Unknown"
+			} else if state == "" {
+				state = "Not installed"
+			}
 		}
 		if requested != "" && harness == requested {
 			state += " [requested]"

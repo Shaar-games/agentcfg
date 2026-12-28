@@ -210,7 +210,7 @@ func TestPowerShellUTF8BOMSettingsEditAndPluginInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plugins := discoverPlugins(root, cfg)
+	plugins := discoverPlugins(cfg)
 	if len(plugins) != 1 || !plugins[0].Valid || plugins[0].Name != "demo" {
 		t.Fatalf("BOM plugin incorrectly reported invalid: %+v", plugins)
 	}
@@ -280,7 +280,7 @@ func TestPluginDiscoveryIncludesEmptyPluginAndInvalidManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plugins := discoverPlugins(root, cfg)
+	plugins := discoverPlugins(cfg)
 	if len(plugins) != 2 {
 		t.Fatalf("unexpected plugins: %+v", plugins)
 	}
@@ -315,7 +315,7 @@ func TestPluginDiscoveryAcceptsV11Manifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plugins := discoverPlugins(root, cfg)
+	plugins := discoverPlugins(cfg)
 	if len(plugins) != 1 || !plugins[0].Valid || plugins[0].Name != "demo" || plugins[0].Description != "Demo plugin" {
 		t.Fatalf("v1.1 plugin incorrectly reported: %+v", plugins)
 	}
@@ -331,7 +331,7 @@ func TestPluginDiscoveryAcceptsV11Manifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plugins = discoverPlugins(root, cfg)
+	plugins = discoverPlugins(cfg)
 	if len(plugins) != 1 || plugins[0].Valid {
 		t.Fatalf("non-string displayName accepted: %+v", plugins)
 	}

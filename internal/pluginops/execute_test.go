@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"agentcfg/internal/pathutil"
+
+	"github.com/gofrs/flock"
 )
 
 const (
@@ -156,7 +158,7 @@ func TestInstallListInspectUpdateUninstall(t *testing.T) {
 	assertNoWorkDirs(t, root)
 }
 
-func TestUpdateRollsBackToLastLoadableCommit(t *testing.T) {
+func TestUpdateNeverActivatesInvalidCommit(t *testing.T) {
 	requireGit(t)
 	root := t.TempDir()
 	repo := newRepo(t)
@@ -169,12 +171,9 @@ func TestUpdateRollsBackToLastLoadableCommit(t *testing.T) {
 		t.Fatalf("update to v2: %v\n%s", err, stderr)
 	}
 	bad := commitFile(t, repo, "plugin.json", "{\n", "break")
-	_, stderr, err := runPlugin(t, root, "plugin", "update", "demo")
+	_, _, err := runPlugin(t, root, "plugin", "update", "demo")
 	if err == nil {
 		t.Fatal("expected update of a broken manifest to fail")
-	}
-	if !strings.Contains(stderr, "rolled back demo to "+second) {
-		t.Fatalf("stderr %q err %v", stderr, err)
 	}
 	installed := filepath.Join(root, ".agentcfg", "plugins", "demo")
 	head := gitCmd(t, installed, "rev-parse", "HEAD")
@@ -182,8 +181,8 @@ func TestUpdateRollsBackToLastLoadableCommit(t *testing.T) {
 		t.Fatalf("HEAD = %s, want %s (first %s bad %s)", head, second, first, bad)
 	}
 	reflog := gitCmd(t, installed, "reflog", "--format=%H")
-	if !strings.Contains(reflog, bad) {
-		t.Fatalf("bad commit was not checked out before rollback:\n%s", reflog)
+	if strings.Contains(reflog, bad) {
+		t.Fatalf("invalid commit was activated:\n%s", reflog)
 	}
 	body, err := os.ReadFile(filepath.Join(installed, "plugin.json"))
 	if err != nil {
@@ -455,6 +454,32 @@ func TestLinkUpdateAndUninstall(t *testing.T) {
 	}
 }
 
+func TestRetargetedLinkIsPreserved(t *testing.T) {
+	requireDirLink(t)
+	root, source, replacement := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(source, "plugin.json"), []byte(manifestJSON("demo", "1")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runPlugin(t, root, "plugin", "link", source); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(root, ".agentcfg", "plugins", "demo")
+	if err := os.Remove(dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := createDirLink(t.Context(), dest, replacement); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"update", "uninstall"} {
+		if _, _, err := runPlugin(t, root, "plugin", op, "demo"); err == nil || !strings.Contains(err.Error(), "target has changed") {
+			t.Fatalf("%s: %v", op, err)
+		}
+	}
+	if err := checkLink(dest, replacement); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLinkRejectsMissingManifest(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(t.TempDir(), "empty")
@@ -470,6 +495,103 @@ func TestLinkRejectsMissingManifest(t *testing.T) {
 	}
 	if _, _, err := runPlugin(t, root, "plugin", "link", file); err == nil {
 		t.Fatal("expected a file path to fail")
+	}
+}
+
+func TestV11InstallUpdateAndLocalChanges(t *testing.T) {
+	root, repo := t.TempDir(), newRepo(t)
+	commitManifest(t, repo, "demo", "1", "initial")
+	if _, _, err := runPlugin(t, root, "plugin", "install", repo); err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, repo, "plugin.json", "\ufeff"+strings.Replace(manifestJSON("demo", "2"), "1.0.0", "1.1.0", 1), "v1.1")
+	commitFile(t, repo, "hooks.json", `{"$schema":"https://agent-plugins.org/schemas/1.1.0/hooks.schema.json","hooks":{"SessionStart":[{"command":"never-run-me"}]}}`, "hooks")
+	if _, _, err := runPlugin(t, root, "plugin", "update", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runPlugin(t, root, "plugin", "inspect", "demo")
+	if err != nil || !strings.Contains(out, "hooks (disabled): SessionStart") || strings.Contains(out, "never-run-me") {
+		t.Fatal(out, err)
+	}
+	if _, _, err := runPlugin(t, t.TempDir(), "plugin", "install", repo); err != nil {
+		t.Fatal(err)
+	}
+	edit := filepath.Join(root, ".agentcfg", "plugins", "demo", "local.txt")
+	if err := os.WriteFile(edit, []byte("my edit"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"update", "uninstall"} {
+		if _, _, err := runPlugin(t, root, "plugin", action, "demo"); err == nil {
+			t.Fatalf("%s accepted a dirty clone", action)
+		}
+		if data, err := os.ReadFile(edit); err != nil || string(data) != "my edit" {
+			t.Fatalf("%s changed a manual edit", action)
+		}
+	}
+}
+
+func TestMigrateOnlyIdenticalStandaloneSkills(t *testing.T) {
+	requireDirLink(t)
+	root, target := t.TempDir(), filepath.Join(t.TempDir(), "team kit")
+	base := filepath.Join(root, ".agentcfg")
+	for _, src := range []string{base, target} {
+		for _, name := range []string{"same", "other"} {
+			dir := filepath.Join(src, "skills", name)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			content := "---\nname: " + name + "\ndescription: test\n---\n"
+			if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(base, "skills", "other", "local.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "plugin.json"), []byte(strings.Replace(manifestJSON("kit", "2"), "1.0.0", "1.1.0", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runPlugin(t, root, "plugin", "link", target)
+	if err != nil || !strings.Contains(out, "plugin migrate kit") {
+		t.Fatal(out, err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "skills", "same", "SKILL.md")); err != nil {
+		t.Fatal("link must not move files", err)
+	}
+	for range 2 {
+		if _, _, err := runPlugin(t, root, "plugin", "migrate", "kit"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(base, "skills", "same")); !os.IsNotExist(err) {
+		t.Fatal("duplicate remains")
+	}
+	if b, err := os.ReadFile(filepath.Join(base, "skills", "other", "local.txt")); err != nil || string(b) != "keep" {
+		t.Fatal("unrelated file modified", err)
+	}
+	backups, err := filepath.Glob(filepath.Join(base, "plugin-backups", "kit-*", "same", "SKILL.md"))
+	if err != nil || len(backups) != 1 {
+		t.Fatal(backups, err)
+	}
+}
+
+func TestPluginWritesRespectSyncLock(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, ".agentcfg")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock := flock.New(filepath.Join(dir, "sync.lock"))
+	defer lock.Close()
+	if ok, err := lock.TryLock(); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, _, err := runPlugin(t, root, "plugin", "list"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runPlugin(t, root, "plugin", "uninstall", "demo"); err == nil || !strings.Contains(err.Error(), "another operation") {
+		t.Fatal(err)
 	}
 }
 

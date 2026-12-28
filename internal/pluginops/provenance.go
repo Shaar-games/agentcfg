@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"agentcfg/internal/config"
 	"agentcfg/internal/pathutil"
 )
 
@@ -61,7 +62,7 @@ func loadProvenance(root string) (provenance, error) {
 	}
 	seen := map[string]bool{}
 	for _, rec := range doc.Plugins {
-		if rec.Name == "" || !validPluginName(rec.Name) {
+		if !config.ValidPluginName(rec.Name) {
 			return provenance{}, fmt.Errorf("plugin provenance: invalid name %q", rec.Name)
 		}
 		if seen[rec.Name] {
@@ -96,21 +97,19 @@ func saveProvenance(root string, doc provenance) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".plugin-sources-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
-			_ = os.Remove(tmp)
-			return err
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			_ = os.Remove(tmp)
-			return err
-		}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		tmp.Close()
+		return err
 	}
-	return nil
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func upsertProvenance(root string, rec record) error {
@@ -193,6 +192,22 @@ func removeClone(path string) error {
 		return err
 	}
 	return os.RemoveAll(path)
+}
+
+func checkLink(path, expected string) error {
+	target, err := os.Readlink(path)
+	if err != nil {
+		return fmt.Errorf("expected a managed link at %s: %w", path, err)
+	}
+	if target == expected {
+		return nil
+	}
+	actual, err := os.Stat(path)
+	original, originalErr := os.Stat(expected)
+	if err != nil || originalErr != nil || !os.SameFile(actual, original) {
+		return fmt.Errorf("refusing to modify %s: link target has changed", path)
+	}
+	return nil
 }
 
 func removeLink(path string) error {

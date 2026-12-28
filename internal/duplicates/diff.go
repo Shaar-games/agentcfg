@@ -1,6 +1,7 @@
 package duplicates
 
 import (
+	"strconv"
 	"strings"
 )
 
@@ -187,29 +188,7 @@ func formatHunkHeader(oldStart, oldCount, newStart, newCount int) string {
 
 func hunkRange(start, count int) string {
 	if count == 1 {
-		return itoa(start)
+		return strconv.Itoa(start)
 	}
-	return itoa(start) + "," + itoa(count)
-}
-
-func itoa(value int) string {
-	if value == 0 {
-		return "0"
-	}
-	negative := value < 0
-	if negative {
-		value = -value
-	}
-	var digits [20]byte
-	i := len(digits)
-	for value > 0 {
-		i--
-		digits[i] = byte('0' + value%10)
-		value /= 10
-	}
-	if negative {
-		i--
-		digits[i] = '-'
-	}
-	return string(digits[i:])
+	return strconv.Itoa(start) + "," + strconv.Itoa(count)
 }

@@ -65,22 +65,6 @@ func httpEntry(name, endpoint string) config.Server {
 	return config.Server{Name: name, Type: "streamable-http", URL: endpoint, Sharing: "shared"}
 }
 
-func isolateRuntimeHome(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	for _, key := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"} {
-		t.Setenv(key, root)
-	}
-	temp := t.TempDir()
-	for _, key := range []string{"TMP", "TEMP", "TMPDIR"} {
-		t.Setenv(key, temp)
-	}
-	if err := os.MkdirAll(filepath.Join(root, ".agentcfg"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return root
-}
-
 func writeRuntimeFile(t *testing.T, root, name string, document any) {
 	t.Helper()
 	data, err := json.Marshal(document)
@@ -190,26 +174,6 @@ func TestStartBackoffSchedule(t *testing.T) {
 	}
 }
 
-func TestShortStartErrorRedactsEnvAndTokens(t *testing.T) {
-	secret := "super-secret-value"
-	server := config.Server{
-		Env:     map[string]string{"TOKEN": secret},
-		Headers: map[string]string{"Authorization": "Bearer " + secret},
-		URL:     "https://user:" + secret + "@example.test/mcp",
-	}
-	text := shortStartError(errors.New("boom TOKEN="+secret+" Bearer "+secret+" password="+secret), server)
-	if strings.Contains(text, secret) {
-		t.Fatalf("start error kept a secret: %s", text)
-	}
-	if !strings.Contains(text, "[redacted]") {
-		t.Fatalf("start error was not redacted: %s", text)
-	}
-	long := shortStartError(errors.New(strings.Repeat("x", 400)), config.Server{})
-	if len([]rune(long)) != maxStartErrorRunes {
-		t.Fatalf("error length = %d, want %d", len([]rune(long)), maxStartErrorRunes)
-	}
-}
-
 func TestAcquireSharesOneStartAndBacksOffFailures(t *testing.T) {
 	restoreStartPolicy(t)
 	s := testControlServer(t)
@@ -239,7 +203,7 @@ func TestAcquireSharesOneStartAndBacksOffFailures(t *testing.T) {
 	for _, client := range peers {
 		go func(client *peer) {
 			ready.Done()
-			backend, err := s.acquire(entry, client)
+			backend, err := s.acquire(entry, client, nil)
 			results <- result{backend, err}
 		}(client)
 	}
@@ -269,9 +233,6 @@ func TestAcquireSharesOneStartAndBacksOffFailures(t *testing.T) {
 	}
 
 	var delays []time.Duration
-	startSleeper = func(context.Context, time.Duration) error {
-		return nil
-	}
 	startGate = func(context.Context, string) error {
 		return errors.New("TOKEN=super-secret-value")
 	}
@@ -282,17 +243,17 @@ func TestAcquireSharesOneStartAndBacksOffFailures(t *testing.T) {
 		return nil
 	}
 	for attempt := 0; attempt < 8; attempt++ {
-		_, err := s.acquire(secretEntry, openPeer(t))
+		_, err := s.acquire(secretEntry, openPeer(t), nil)
 		if err == nil || strings.Contains(err.Error(), "suspended") {
 			t.Fatalf("attempt %d: %v", attempt, err)
 		}
 	}
-	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second}
 	if len(delays) != len(want) {
 		t.Fatalf("backoff delays %v, want %v", delays, want)
 	}
 	for i, delay := range want {
-		if delays[i] != delay {
+		if delays[i] <= 0 || delays[i] > delay {
 			t.Fatalf("delay %d = %s, want %s", i, delays[i], delay)
 		}
 	}
@@ -300,13 +261,13 @@ func TestAcquireSharesOneStartAndBacksOffFailures(t *testing.T) {
 		t.Fatalf("stored last error = %q", text)
 	}
 	before := len(delays)
-	_, err := s.acquire(secretEntry, openPeer(t))
+	_, err := s.acquire(secretEntry, openPeer(t), nil)
 	if err == nil || !strings.Contains(err.Error(), "suspended") || len(delays) != before {
 		t.Fatalf("suspended start err=%v delays=%v", err, delays)
 	}
 
 	secretEntry.URL += "/next"
-	_, err = s.acquire(secretEntry, openPeer(t))
+	_, err = s.acquire(secretEntry, openPeer(t), nil)
 	if err == nil || strings.Contains(err.Error(), "suspended") {
 		t.Fatalf("changed configuration did not clear suspension: %v", err)
 	}
@@ -319,14 +280,73 @@ func TestAcquireWaitsBeforeTheFourthStart(t *testing.T) {
 	entry := httpEntry("alpha", "http://127.0.0.1:9/mcp")
 	startGate = func(context.Context, string) error { return errors.New("fail") }
 	for attempt := 0; attempt < 3; attempt++ {
-		if _, err := s.acquire(entry, openPeer(t)); err == nil {
+		if _, err := s.acquire(entry, openPeer(t), nil); err == nil {
 			t.Fatal("expected a start failure")
 		}
 	}
-	begin := time.Now()
-	_, err := s.acquire(entry, openPeer(t))
-	if err == nil || time.Since(begin) < 30*time.Millisecond {
-		t.Fatalf("fourth start err=%v elapsed=%s", err, time.Since(begin))
+	notBefore := s.states[entry.Name].retryAt
+	_, err := s.acquire(entry, openPeer(t), nil)
+	if err == nil || time.Now().Before(notBefore) {
+		t.Fatalf("fourth start err=%v expected delay until %s", err, notBefore)
+	}
+}
+
+func TestImplicitCwdAndExpiredSuspension(t *testing.T) {
+	restoreStartPolicy(t)
+	s := testControlServer(t)
+	entry := config.Server{Name: "alpha", Type: "stdio", Command: "fixture"}
+	id, err := ConfigID(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.states["alpha"] = startState{configID: id, retryState: retryState{8, time.Now().Add(-time.Second)}}
+	startGate = func(context.Context, string) error { return errors.New("unlabelled-secret") }
+	for _, cwd := range []string{s.root, t.TempDir()} {
+		if _, err := s.acquire(entry, openPeer(t), wire.Raw(cwd)); err == nil {
+			t.Fatal("expected start failure")
+		}
+	}
+	state := s.states["alpha"]
+	if state.configID != id || state.failures != 2 || state.lastError != "MCP startup failed" {
+		t.Fatalf("inherited cwd or expired suspension changed the definition: %+v", state)
+	}
+	if got := s.status().Errors["alpha"]["MCP startup failed"]; got != 2 {
+		t.Fatalf("grouped start failures = %d", got)
+	}
+}
+
+func TestRestartInvalidatesInFlightStart(t *testing.T) {
+	restoreStartPolicy(t)
+	s := testControlServer(t)
+	entry := httpEntry("alpha", "http://127.0.0.1:9/mcp")
+	writeRuntimeFile(t, s.root, "mcp.json", map[string]any{"mcpServers": map[string]any{"alpha": entry}})
+	entered := make(chan struct{})
+	startGate = func(ctx context.Context, _ string) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	p := openPeer(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.acquire(entry, p, nil)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("start not entered")
+	}
+	if err := controlError(t, roundTrip(t, s, "restart", wire.Message{"server": wire.Raw("alpha")})); err != "" {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil || len(s.backends) != 0 || s.states["alpha"].failures != 0 {
+			t.Fatalf("superseded start became active or counted as a failure: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("start did not stop after restart")
 	}
 }
 
@@ -352,7 +372,7 @@ func TestReloadClosesOnlyStaleBackends(t *testing.T) {
 	backend.configID = id
 	backend.started = time.Now().UTC()
 	s.backends["alpha"] = backend
-	s.states["alpha"] = startState{failures: 8, suspended: true, lastError: "old", configID: id}
+	s.states["alpha"] = startState{retryState: retryState{8, time.Now().Add(time.Minute)}, lastError: "old", configID: id}
 
 	if err := os.WriteFile(filepath.Join(s.root, ".agentcfg", "mcp.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
@@ -361,7 +381,7 @@ func TestReloadClosesOnlyStaleBackends(t *testing.T) {
 	if controlError(t, failed) == "" {
 		t.Fatal("invalid configuration was reloaded")
 	}
-	if _, ok := s.backends["alpha"]; !ok || backend.ctx.Err() != nil || !s.states["alpha"].suspended {
+	if _, ok := s.backends["alpha"]; !ok || backend.ctx.Err() != nil || !s.states["alpha"].suspended() {
 		t.Fatal("failed reload closed a backend or cleared suspension")
 	}
 	if s.timeout != time.Minute {
@@ -385,7 +405,7 @@ func TestReloadClosesOnlyStaleBackends(t *testing.T) {
 	if s.idle != 30*time.Second || s.timeout != 9*time.Second || backend.requestTimeout() != 9*time.Second {
 		t.Fatalf("timeouts idle=%s request=%s backend=%s", s.idle, s.timeout, backend.requestTimeout())
 	}
-	if s.states["alpha"].suspended || s.states["alpha"].failures != 0 {
+	if s.states["alpha"].suspended() || s.states["alpha"].failures != 0 {
 		t.Fatalf("reload left the start suspension in place: %+v", s.states["alpha"])
 	}
 	closed := roundTrip(t, s, "reload", wire.Message{"changedOnly": wire.Raw(true)})
@@ -419,10 +439,10 @@ func TestRestartClosesNamedBackendOnly(t *testing.T) {
 		return backend
 	}
 	alpha, beta := makeBackend("alpha"), makeBackend("beta")
-	s.states["alpha"] = startState{failures: 8, suspended: true, configID: alpha.configID}
+	s.states["alpha"] = startState{retryState: retryState{8, time.Now().Add(time.Minute)}, configID: alpha.configID}
 	unknown := roundTrip(t, s, "restart", wire.Message{"server": wire.Raw("missing")})
-	if !strings.Contains(controlError(t, unknown), "unknown MCP server") || alpha.ctx.Err() != nil || !s.states["alpha"].suspended {
-		t.Fatalf("unknown restart changed state: %s suspended=%v", controlError(t, unknown), s.states["alpha"].suspended)
+	if !strings.Contains(controlError(t, unknown), "unknown MCP server") || alpha.ctx.Err() != nil || !s.states["alpha"].suspended() {
+		t.Fatalf("unknown restart changed state: %s suspended=%v", controlError(t, unknown), s.states["alpha"].suspended())
 	}
 	if s.ctx.Err() != nil {
 		t.Fatal("restart stopped the broker")
@@ -437,7 +457,7 @@ func TestRestartClosesNamedBackendOnly(t *testing.T) {
 	if _, exists := s.backends["beta"]; !exists || beta.ctx.Err() != nil {
 		t.Fatal("restart closed a different server")
 	}
-	if s.states["alpha"].suspended || s.states["alpha"].failures != 0 {
+	if s.states["alpha"].suspended() || s.states["alpha"].failures != 0 {
 		t.Fatalf("restart did not clear suspension: %+v", s.states["alpha"])
 	}
 	if s.ctx.Err() != nil {
@@ -489,7 +509,10 @@ func TestStatusReportsIdentityProtocolAndRestarts(t *testing.T) {
 	modernBackend.configID = id
 	modernBackend.started = started
 	s := &server{root: t.TempDir(), backends: map[string]*backend{"legacy": legacyBackend, "modern": modernBackend}}
+	s.noteSuccessLocked(entry.Name, id, 2*time.Millisecond)
+	s.noteSuccessLocked(entry.Name, id, 5*time.Millisecond)
 	legacyPeer := attachTestPeer(t, legacyBackend)
+	legacyPeer.peer.harness = "codex"
 	initializePeer(t, legacyBackend, legacyPeer)
 	modernPeer := attachTestPeer(t, modernBackend)
 	modernBackend.handle(modernPeer.peer, modernMessage(7, "tools/call", map[string]any{"name": "lookup"}))
@@ -502,6 +525,13 @@ func TestStatusReportsIdentityProtocolAndRestarts(t *testing.T) {
 		t.Fatalf("backends = %+v", status.Backends)
 	}
 	got := status.Backends[1]
+	if got.ClientsByHarness["codex"] != 1 || got.ProtocolVersion != "2025-11-25" || got.LastInitialized == "" || got.AverageStartupMS != 3.5 {
+		t.Fatalf("legacy initialization details = %+v", got)
+	}
+	status.Compare(map[string]config.Server{"test": entry})
+	if status.Backends[0].Generation != "stale" || status.Backends[1].Generation != "current" {
+		t.Fatalf("generation = %+v", status.Backends)
+	}
 	if got.ConfigID != id || got.Started != "2026-12-18T10:00:00Z" || got.Protocol != "legacy" || got.Restarts != 2 ||
 		got.LastError != legacyBackend.lastError || got.PID != 12345 || got.Clients != 1 || got.Isolated || got.Pending != 0 {
 		t.Fatalf("legacy status = %+v", got)
@@ -568,24 +598,34 @@ func TestControlHelloVersions(t *testing.T) {
 	}
 }
 
-func TestLogPathAndControlDoNotStartABroker(t *testing.T) {
-	root := isolateRuntimeHome(t)
-	path, err := LogPath(root)
-	if err != nil {
-		t.Fatal(err)
+func TestLogRetentionAndCursor(t *testing.T) {
+	var log eventLog
+	for range maxLogEvents + 5 {
+		log.add("alpha", "MCP startup failed", true)
 	}
+	events := log.since(time.Time{})
+	if len(events) != maxLogEvents || log.errors()["alpha"]["MCP startup failed"] != maxLogEvents {
+		t.Fatal("retention and error history do not share the same limit")
+	}
+	if tail := log.since(events[len(events)-2].Time); len(tail) != 1 || tail[0] != events[len(events)-1] {
+		t.Fatalf("non-monotonic cursor: %d events", len(tail))
+	}
+}
+
+func TestLogsAndControlDoNotStartABroker(t *testing.T) {
+	root := isolateRuntimeHome(t)
 	endpoint, err := ipc.ForRoot(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if path != brokerLog(endpoint) {
-		t.Fatalf("log path = %s, want %s", path, brokerLog(endpoint))
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("LogPath created the log: %v", err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	if events, err := ReadLogs(ctx, root, time.Time{}); err != nil || len(events) != 0 {
+		t.Fatalf("logs without broker = %v, %v", events, err)
+	}
+	if err := Authenticated(ctx, root, "alpha"); err != nil {
+		t.Fatal(err)
+	}
 	if err := Restart(ctx, root, "alpha"); err == nil {
 		t.Fatal("restart succeeded without a broker")
 	}
@@ -632,6 +672,13 @@ func TestRunningBrokerRestartReloadAndStatus(t *testing.T) {
 	}
 	if status.Proxy != CurrentProxy() {
 		t.Fatalf("proxy = %+v", status.Proxy)
+	}
+	if status.Backends[0].ClientsByHarness["direct"] != 1 {
+		t.Fatalf("broker metrics = %+v", status.Backends[0])
+	}
+	events, err := ReadLogs(context.Background(), root, time.Time{})
+	if err != nil || len(events) != 1 || events[0].Server != "alpha" || events[0].Error {
+		t.Fatalf("startup logs = %+v, %v", events, err)
 	}
 
 	writeRuntimeFile(t, root, "mcp.json", map[string]any{"mcpServers": map[string]any{
@@ -688,6 +735,28 @@ func TestRunningBrokerRestartReloadAndStatus(t *testing.T) {
 	}
 	if err := connectFailure(root, "bad"); err == nil || !strings.Contains(err.Error(), "suspended") {
 		t.Fatalf("expected suspension, got %v", err)
+	}
+	failures, err := ReadLogs(context.Background(), root, events[0].Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	for _, event := range failures {
+		if event.Error && event.Server == "bad" {
+			count++
+		}
+		if !event.Time.After(events[0].Time) || strings.Contains(event.Message, "agentcfg-missing-zz") {
+			t.Fatalf("unfiltered log event = %+v", event)
+		}
+	}
+	if count != 8 {
+		t.Fatalf("startup failure events = %d", count)
+	}
+	if err := Authenticated(context.Background(), root, "bad"); err != nil {
+		t.Fatal(err)
+	}
+	if err := connectFailure(root, "bad"); err == nil || strings.Contains(err.Error(), "suspended") {
+		t.Fatalf("successful login did not clear suspension: %v", err)
 	}
 	if err := Reload(context.Background(), root, false); err != nil {
 		t.Fatal(err)

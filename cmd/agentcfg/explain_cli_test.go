@@ -73,3 +73,19 @@ func TestExplainAndDuplicatesDoNotCreateCanonicalFiles(t *testing.T) {
 		t.Fatalf("inspection created a canonical directory: %v", err)
 	}
 }
+
+func TestEmptySyncSelectorCannotApplyFullPlan(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, name := range []string{"only", "server", "plugin", "skill", "harness"} {
+		var output, diagnostics bytes.Buffer
+		err := run(context.Background(), []string{"sync", "--apply", "--" + name + "="}, strings.NewReader(""), &output, &diagnostics)
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Fatalf("empty --%s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".agentcfg")); !os.IsNotExist(err) {
+		t.Fatal("empty selector modified home")
+	}
+}

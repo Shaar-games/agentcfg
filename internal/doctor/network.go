@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"agentcfg/internal/bootstrap"
 	"agentcfg/internal/broker"
 	"agentcfg/internal/config"
 )
@@ -39,11 +40,13 @@ type networkReport struct {
 type certInfo struct {
 	Name     string `json:"name"`
 	Set      bool   `json:"set"`
+	Status   string `json:"status,omitempty"`
 	BaseName string `json:"baseName,omitempty"`
 }
 
 type serverProxy struct {
 	Name      string         `json:"name"`
+	Route     string         `json:"route,omitempty"`
 	Variables []proxyCompare `json:"variables"`
 }
 
@@ -63,7 +66,7 @@ type probeResult struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-func collectNetwork(ctx context.Context, status broker.Status, statusErr error, opt options, servers []config.Server, matched bool, miss serverReport) (networkReport, error) {
+func collectNetwork(ctx context.Context, home string, status broker.Status, statusErr error, opt options, servers []config.Server, matched bool, miss serverReport) (networkReport, error) {
 	if err := ctx.Err(); err != nil {
 		return networkReport{}, err
 	}
@@ -71,7 +74,7 @@ func collectNetwork(ctx context.Context, status broker.Status, statusErr error, 
 	report := networkReport{
 		ProcessHTTP:    process.HTTPProxy,
 		ProcessHTTPS:   process.HTTPSProxy,
-		ProcessNoProxy: safeNoProxy(process.NoProxy),
+		ProcessNoProxy: broker.SafeNoProxy(process.NoProxy),
 		Certificates:   certificateInfo(),
 		ServerProxies:  make([]serverProxy, 0, len(servers)),
 		Differences:    []string{},
@@ -90,8 +93,38 @@ func collectNetwork(ctx context.Context, status broker.Status, statusErr error, 
 	} else {
 		report.BrokerNote = "broker stopped; the detached process environment was not observed"
 	}
+	selected := make(map[string]config.Server, len(servers))
 	for _, server := range servers {
+		selected[server.Name] = server
 		report.ServerProxies = append(report.ServerProxies, compareServerProxy(server))
+	}
+	native, err := bootstrap.DiscoverServers(home)
+	if err != nil {
+		report.Differences = append(report.Differences, "native configuration unavailable")
+	} else {
+		for _, candidate := range native.Servers {
+			server, ok := selected[candidate.NativeName]
+			if !ok {
+				continue
+			}
+			var changes []string
+			if server.Type != candidate.Server.Type || urlHost(server.URL) != urlHost(candidate.Server.URL) {
+				changes = append(changes, "transport or host")
+			}
+			for _, key := range proxyVariables {
+				if envValue(server.Env, key) != envValue(candidate.Server.Env, key) {
+					changes = append(changes, key)
+				}
+			}
+			if len(changes) == 0 {
+				continue
+			}
+			for _, origin := range candidate.Origins {
+				if !origin.Inactive && (opt.harness == "" || origin.Harness == opt.harness) {
+					report.Differences = append(report.Differences, fmt.Sprintf("%s native %s differs in %s", origin.Harness, server.Name, strings.Join(changes, ", ")))
+				}
+			}
+		}
 	}
 	switch {
 	case opt.server != "" && !matched:
@@ -106,7 +139,7 @@ func collectNetwork(ctx context.Context, status broker.Status, statusErr error, 
 		report.Contact = "server has no URL; no request was sent"
 	default:
 		report.Contact = "one server was probed"
-		result := probeServer(ctx, servers[0].Name, servers[0].URL)
+		result := probeServer(ctx, servers[0])
 		if err := ctx.Err(); err != nil {
 			return networkReport{}, err
 		}
@@ -123,6 +156,22 @@ func certificateInfo() []certInfo {
 		item := certInfo{Name: name, Set: value != ""}
 		if item.Set {
 			item.BaseName = filepath.Base(value)
+			info, err := os.Stat(value)
+			switch {
+			case err != nil:
+				item.Status = "unavailable"
+			case name == "SSL_CERT_DIR" && info.IsDir():
+				item.Status = "directory found"
+			case !info.Mode().IsRegular() || info.Size() > 8<<20:
+				item.Status = "not a regular CA bundle under 8 MiB"
+			default:
+				pem, err := os.ReadFile(value)
+				if err != nil || !x509.NewCertPool().AppendCertsFromPEM(pem) {
+					item.Status = "no readable PEM certificates"
+				} else {
+					item.Status = "contains PEM certificates"
+				}
+			}
 		}
 		out = append(out, item)
 	}
@@ -133,12 +182,16 @@ func proxyDiffs(process, brokerSnap broker.ProxySnapshot) []string {
 	var diffs []string
 	if process.HTTPProxy != brokerSnap.HTTPProxy {
 		diffs = append(diffs, fmt.Sprintf("HTTP proxy process %s, broker %s", onOff(process.HTTPProxy), onOff(brokerSnap.HTTPProxy)))
+	} else if process.HTTPHost != brokerSnap.HTTPHost {
+		diffs = append(diffs, "HTTP proxy hosts differ")
 	}
 	if process.HTTPSProxy != brokerSnap.HTTPSProxy {
 		diffs = append(diffs, fmt.Sprintf("HTTPS proxy process %s, broker %s", onOff(process.HTTPSProxy), onOff(brokerSnap.HTTPSProxy)))
+	} else if process.HTTPSHost != brokerSnap.HTTPSHost {
+		diffs = append(diffs, "HTTPS proxy hosts differ")
 	}
-	processNo := safeNoProxy(process.NoProxy)
-	brokerNo := safeNoProxy(brokerSnap.NoProxy)
+	processNo := broker.SafeNoProxy(process.NoProxy)
+	brokerNo := broker.SafeNoProxy(brokerSnap.NoProxy)
 	if processNo != brokerNo {
 		diffs = append(diffs, fmt.Sprintf("NO_PROXY process %q, broker %q", displayNoProxy(processNo), displayNoProxy(brokerNo)))
 	}
@@ -159,10 +212,11 @@ func displayNoProxy(value string) string {
 	return value
 }
 
+var proxyVariables = []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"}
+
 func compareServerProxy(server config.Server) serverProxy {
-	names := []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"}
-	compared := serverProxy{Name: server.Name, Variables: make([]proxyCompare, 0, len(names))}
-	for _, name := range names {
+	compared := serverProxy{Name: server.Name, Variables: make([]proxyCompare, 0, len(proxyVariables))}
+	for _, name := range proxyVariables {
 		serverSet, serverHost := endpointState(name, envValue(server.Env, name))
 		processSet, processHost := endpointState(name, processEnv(name))
 		item := proxyCompare{
@@ -181,6 +235,18 @@ func compareServerProxy(server config.Server) serverProxy {
 		}
 		compared.Variables = append(compared.Variables, item)
 	}
+	if server.URL != "" {
+		req, err := http.NewRequest(http.MethodGet, server.URL, nil)
+		compared.Route = "invalid"
+		if err == nil {
+			if proxy, err := config.ProxyForServer(server)(req); err == nil {
+				compared.Route = "direct"
+				if proxy != nil {
+					compared.Route = "proxy " + proxy.Host
+				}
+			}
+		}
+	}
 	return compared
 }
 
@@ -190,9 +256,9 @@ func endpointState(name, raw string) (bool, string) {
 		return false, ""
 	}
 	if name == "NO_PROXY" {
-		return true, safeNoProxy(raw)
+		return true, broker.SafeNoProxy(raw)
 	}
-	return true, proxyHost(raw)
+	return true, broker.ProxyHost(raw)
 }
 
 func envValue(env map[string]string, key string) string {
@@ -217,9 +283,9 @@ func processEnv(key string) string {
 	return strings.TrimSpace(os.Getenv(strings.ToLower(key)))
 }
 
-func probeServer(ctx context.Context, name, rawURL string) probeResult {
-	result := probeResult{Server: name}
-	requested, strippedUser, err := requestURL(rawURL)
+func probeServer(ctx context.Context, server config.Server) probeResult {
+	result := probeResult{Server: server.Name}
+	requested, strippedUser, err := requestURL(server.URL)
 	if err != nil {
 		result.Class = "http"
 		result.Detail = "request was not sent"
@@ -235,7 +301,9 @@ func probeServer(ctx context.Context, name, rawURL string) probeResult {
 	}
 	request.Header.Del("Authorization")
 	request.Header.Del("Proxy-Authorization")
-	client := &http.Client{Timeout: probeTimeout, CheckRedirect: safeRedirect}
+	transport := &http.Transport{Proxy: config.ProxyForServer(server)}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: probeTimeout, CheckRedirect: safeRedirect}
 	response, err := client.Do(request)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
@@ -265,21 +333,16 @@ func requestURL(raw string) (string, bool, error) {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", false, errors.New("invalid probe URL")
 	}
-	stripped := parsed.User != nil
-	parsed.User = nil
+	stripped := parsed.User != nil || parsed.RawQuery != ""
+	parsed.User, parsed.RawQuery, parsed.Fragment = nil, "", ""
 	return parsed.String(), stripped, nil
 }
 
-func safeRedirect(request *http.Request, via []*http.Request) error {
+func safeRedirect(request *http.Request, _ []*http.Request) error {
 	if request.URL != nil && request.URL.User != nil {
 		return errCredentialRedirect
 	}
-	if len(via) >= 5 {
-		return http.ErrUseLastResponse
-	}
-	request.Header.Del("Authorization")
-	request.Header.Del("Proxy-Authorization")
-	return nil
+	return http.ErrUseLastResponse
 }
 
 func classifyProbe(response *http.Response, err error) string {
@@ -306,7 +369,7 @@ func classifyProbe(response *http.Response, err error) string {
 	if response == nil {
 		return "http"
 	}
-	if response.StatusCode >= 200 && response.StatusCode < 400 {
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		return "ok"
 	}
 	return "http"

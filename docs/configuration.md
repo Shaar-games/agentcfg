@@ -173,6 +173,31 @@ Use fully qualified plugin IDs in overrides:
 
 Server overrides replace only fields explicitly present. For example, `"harnesses": []` clears a narrower filter. `sharing` accepts exactly `shared` or `isolated`; an empty string is invalid. Skills use `metadata.harness` in their own SKILL.md, not settings overrides.
 
+Use the optional `proxy` map in a server override to set `HTTP_PROXY`,
+`HTTPS_PROXY` or `NO_PROXY` for one server. This keeps local network policy
+out of portable plugin files. For example, the following configuration routes
+HTTPS requests for `infinite` through a proxy except for internal hosts.
+
+~~~json
+{
+  "serverOverrides": {
+    "infinite": {
+      "proxy": {
+        "HTTPS_PROXY": "http://proxy.example.org:8080",
+        "NO_PROXY": "localhost,.internal.example.org,10.0.0.0/8"
+      }
+    }
+  }
+}
+~~~
+
+Streamable HTTP uses Go's proxy rules. Omitted values inherit the process
+environment and an empty value clears that setting. Stdio commands receive
+these variables in their environment and apply their own network policy.
+OAuth discovery and token exchanges keep their separate transport policy.
+Use `agentcfg doctor network` to compare the detached broker and current
+shell. Restart the broker to pick up a changed shell environment.
+
 `shared` is the server default and requests a shared upstream instance. `isolated` requests a separate upstream connection for each client. Choose the latter when an MCP relies on private session state or client callbacks; see the runtime documentation for the supported shared-session operations.
 
 Skills are distributed into each selected harness's own directory; Codex uses `~/.codex/skills/` (its [supported legacy user location](https://github.com/openai/codex/blob/main/codex-rs/ext/skills/src/host_roots.rs)), rather than the shared `~/.agents/skills/`. During initialization, imported skills from every native location are backed up and removed after their canonical copies have been verified; enabled destinations are replaced with physical copies. Existing agentcfg-managed shared skills migrate on the next sync. Unimported skills and manually modified managed entries are protected. `agentcfg restore` restores the original shared imports when an initialization restore point exists.
@@ -216,7 +241,18 @@ A minimal `plugin.json` is:
 
 The required name uses 1–64 ASCII lowercase letters, numbers, dots or hyphens, begins and ends with an alphanumeric character, and contains neither `--` nor `..`. Optional metadata fields are `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` and `extensions`. `displayName` is accepted on schema 1.0.0 and 1.1.0.
 
-Schema `https://agent-plugins.org/schemas/1.1.0/plugin.schema.json` is also accepted. It may add `icon`, `privacyPolicyUrl`, and `termsOfServiceUrl`. The two legal URLs are type-checked and are neither stored nor fetched. An `assets/icon.png` file is recorded when `icon` is omitted. Hook event names in the manifest or in `hooks.json` are recognized and are not executed. Unknown component fields are reported and do not reject the rest of the plugin. A manifest that fails to load is remembered so a later sync does not delete that plugin's managed copies.
+Schema `https://agent-plugins.org/schemas/1.1.0/plugin.schema.json` is also
+accepted. The CLI discovers the fixed asset `assets/icon.png`. It displays
+`privacyPolicyUrl` and `termsOfServiceUrl` in `plugin inspect` without fetching
+them. The 1.1 loader confines component paths to the plugin root. Version
+1.0 keeps support for existing explicitly linked sources.
+
+For version 1.1, the loader checks the root `hooks.json` against the portable
+hooks format and reports recognized events such as `SessionStart`. Support
+is limited to inspection. AgentCFG never executes handlers or installs them
+in a client. Unknown fields and unsupported events produce diagnostics.
+If a manifest or managed component fails to load, sync preserves existing
+managed entries and ownership until the source can be read again.
 
 Metadata is checked by its specified JSON type. Version, URL, email and license strings are not rejected for lacking a particular external format. An author object permits only string fields `name`, `email` and `url`; keywords must be strings.
 
@@ -240,7 +276,9 @@ Both `$schema` and `mcpServers` are required, and no other top-level fields are 
 
 For this example the resolved identifier is `docs-helper.context7`. A plugin's skill `documentation-check` becomes `docs-helper.documentation-check` internally. Its original skill name and source frontmatter remain unchanged.
 
-agentcfg recognizes Agent Plugins 1.0.0 locally. It never fetches a declared schema while loading. Unsupported or mismatched component schema identifiers disable the relevant plugin/component.
+agentcfg recognizes Agent Plugins 1.0.0 and 1.1.0 locally. The MCP schema
+version must match the manifest. No schema is fetched while loading.
+Unsupported or mismatched identifiers disable the affected plugin or component.
 
 ## Plugin paths and variables
 

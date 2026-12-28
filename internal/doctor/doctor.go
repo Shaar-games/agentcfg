@@ -7,9 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -17,6 +20,7 @@ import (
 	"agentcfg/internal/broker"
 	"agentcfg/internal/config"
 	"agentcfg/internal/syncer"
+	"agentcfg/internal/upstream"
 )
 
 const doctorUsage = "usage: agentcfg doctor [--server name] [--harness name] [--json] [--report] [network]"
@@ -46,14 +50,12 @@ func Execute(ctx context.Context, root string, args []string, stdout, stderr io.
 }
 
 type options struct {
-	server     string
-	harness    string
-	json       bool
-	report     bool
-	network    bool
-	help       bool
-	serverSet  bool
-	harnessSet bool
+	server  string
+	harness string
+	json    bool
+	report  bool
+	network bool
+	help    bool
 }
 
 func parseDoctorArgs(args []string) (options, error) {
@@ -61,90 +63,44 @@ func parseDoctorArgs(args []string) (options, error) {
 		args = args[1:]
 	}
 	var opt options
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch arg {
-		case "network":
-			if opt.network {
-				return options{}, errors.New(doctorUsage)
-			}
-			opt.network = true
-		case "--help", "-help", "-h", "help":
-			opt.help = true
-		case "--json", "-json", "--json=true", "-json=true":
-			if opt.json {
-				return options{}, errors.New(doctorUsage)
-			}
-			opt.json = true
-		case "--json=false", "-json=false":
-			opt.json = false
-		case "--report", "-report", "--report=true", "-report=true":
-			if opt.report {
-				return options{}, errors.New(doctorUsage)
-			}
-			opt.report = true
-		case "--report=false", "-report=false":
-			opt.report = false
-		default:
-			name, value, ok, err := takeValue(arg, &i, args)
-			if err != nil {
-				return options{}, err
-			}
-			if !ok {
-				return options{}, errors.New(doctorUsage)
-			}
-			switch name {
-			case "server":
-				if opt.serverSet {
-					return options{}, errors.New(doctorUsage)
-				}
-				opt.serverSet = true
-				opt.server = value
-			case "harness":
-				if opt.harnessSet {
-					return options{}, errors.New(doctorUsage)
-				}
-				opt.harnessSet = true
-				opt.harness = value
-			default:
-				return options{}, errors.New(doctorUsage)
-			}
-		}
+	if len(args) > 0 && args[0] == "network" {
+		opt.network = true
+		args = args[1:]
 	}
-	if opt.serverSet && strings.TrimSpace(opt.server) == "" {
-		return options{}, errors.New("usage: agentcfg doctor --server requires a name")
+	if len(args) == 1 && args[0] == "help" {
+		opt.help = true
+		return opt, nil
 	}
-	if opt.harnessSet && strings.TrimSpace(opt.harness) == "" {
-		return options{}, errors.New("usage: agentcfg doctor --harness requires a name")
-	}
-	opt.server = strings.TrimSpace(opt.server)
-	opt.harness = strings.TrimSpace(opt.harness)
-	return opt, nil
-}
-
-func takeValue(arg string, index *int, args []string) (string, string, bool, error) {
+	flags := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.BoolVar(&opt.json, "json", false, "")
+	flags.BoolVar(&opt.report, "report", false, "")
 	for _, name := range []string{"server", "harness"} {
-		for _, prefix := range []string{"--" + name + "=", "-" + name + "="} {
-			if value, ok := strings.CutPrefix(arg, prefix); ok {
-				if strings.TrimSpace(value) == "" || strings.HasPrefix(value, "-") {
-					return "", "", false, fmt.Errorf("usage: agentcfg doctor --%s requires a name", name)
-				}
-				return name, value, true, nil
+		flags.Func(name, "", func(value string) error {
+			v := strings.TrimSpace(value)
+			dest := &opt.server
+			if name == "harness" {
+				dest = &opt.harness
 			}
-		}
-		if arg == "--"+name || arg == "-"+name {
-			if *index+1 >= len(args) {
-				return "", "", false, fmt.Errorf("usage: agentcfg doctor --%s requires a name", name)
+			if *dest != "" || v == "" || strings.HasPrefix(v, "-") {
+				return errors.New(doctorUsage)
 			}
-			*index++
-			value := args[*index]
-			if strings.TrimSpace(value) == "" || strings.HasPrefix(value, "-") {
-				return "", "", false, fmt.Errorf("usage: agentcfg doctor --%s requires a name", name)
-			}
-			return name, value, true, nil
-		}
+			*dest = v
+			return nil
+		})
 	}
-	return "", "", false, nil
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		opt.help = true
+		return opt, nil
+	} else if err != nil {
+		return options{}, errors.New(doctorUsage)
+	}
+	if flags.NArg() == 1 && flags.Arg(0) == "network" && !opt.network {
+		opt.network = true
+	} else if flags.NArg() != 0 {
+		return options{}, errors.New(doctorUsage)
+	}
+	return opt, nil
 }
 
 func run(ctx context.Context, root string, opt options, stdout, stderr io.Writer) error {
@@ -218,19 +174,17 @@ type backendReport struct {
 }
 
 type serverReport struct {
-	Name        string   `json:"name"`
-	Status      string   `json:"status"`
-	Type        string   `json:"type,omitempty"`
-	Host        string   `json:"host,omitempty"`
-	URL         string   `json:"url,omitempty"`
-	Command     string   `json:"command,omitempty"`
-	Args        []string `json:"args,omitempty"`
-	Env         []pair   `json:"env,omitempty"`
-	Headers     []pair   `json:"headers,omitempty"`
-	AuthState   string   `json:"authState,omitempty"`
-	AuthMessage string   `json:"authMessage,omitempty"`
-	Generation  string   `json:"generation,omitempty"`
-	Actions     []string `json:"actions,omitempty"`
+	Name          string   `json:"name"`
+	Status        string   `json:"status"`
+	Type          string   `json:"type,omitempty"`
+	Host          string   `json:"host,omitempty"`
+	ArgumentCount int      `json:"argumentCount,omitempty"`
+	Env           []pair   `json:"env,omitempty"`
+	Headers       []pair   `json:"headers,omitempty"`
+	AuthState     string   `json:"authState,omitempty"`
+	AuthMessage   string   `json:"authMessage,omitempty"`
+	Generation    string   `json:"generation,omitempty"`
+	Actions       []string `json:"actions,omitempty"`
 }
 
 func diagnose(ctx context.Context, root string, opt options) (report, []string, error) {
@@ -239,6 +193,9 @@ func diagnose(ctx context.Context, root string, opt options) (report, []string, 
 	}
 	cfg, err := config.Load(root)
 	if err != nil {
+		if opt.json || opt.report {
+			return report{}, nil, errors.New("cannot read configuration; run agentcfg validate locally")
+		}
 		return report{}, nil, fmt.Errorf("read configuration: %w", err)
 	}
 	if err = ctx.Err(); err != nil {
@@ -246,8 +203,7 @@ func diagnose(ctx context.Context, root string, opt options) (report, []string, 
 	}
 	home, _ := os.UserHomeDir()
 	clean := cleaner{root: cfg.Root, home: home}.apply
-	// BuildPlan's zero Options are the read-only default. Apply is never called.
-	plan, planErr := syncer.BuildPlan(cfg, syncer.Options{})
+	plan, planErr := syncer.BuildPlan(cfg, syncer.Options{Scope: "user", Home: cfg.Root, SkillMode: "copy", Harness: opt.harness, Server: opt.server})
 	if err = ctx.Err(); err != nil {
 		return report{}, nil, err
 	}
@@ -256,13 +212,24 @@ func diagnose(ctx context.Context, root string, opt options) (report, []string, 
 		return report{}, nil, ctx.Err()
 	}
 
-	warnings := make([]string, 0, len(cfg.Warnings))
-	for _, warning := range cfg.Warnings {
-		warnings = append(warnings, clean(warning))
+	// Parser and native sync errors can quote arbitrary user input.
+	detail := func(value string) string {
+		if value != "" && (opt.json || opt.report) {
+			return redactedValue
+		}
+		return clean(value)
+	}
+	findings := cfg.Warnings
+	if plan != nil && planErr == nil {
+		findings = plan.Warnings
+	}
+	warnings := make([]string, 0, len(findings))
+	for _, warning := range findings {
+		warnings = append(warnings, detail(warning))
 	}
 	faults := make([]string, 0, len(cfg.LoadFaults))
 	for _, fault := range cfg.LoadFaults {
-		faults = append(faults, clean(fault))
+		faults = append(faults, detail(fault))
 	}
 	plugins := make([]pluginReport, 0, len(cfg.Plugins))
 	for _, plugin := range cfg.Plugins {
@@ -275,8 +242,8 @@ func diagnose(ctx context.Context, root string, opt options) (report, []string, 
 			License:       clean(plugin.License),
 			Hooks:         cleanList(clean, plugin.Hooks),
 			Unsupported:   cleanList(clean, plugin.Unsupported),
-			Fault:         clean(plugin.Fault),
-			InstalledFrom: clean(plugin.InstalledFrom),
+			Fault:         detail(plugin.Fault),
+			InstalledFrom: detail(plugin.InstalledFrom),
 		})
 	}
 	sort.Slice(plugins, func(i, j int) bool { return plugins[i].Name < plugins[j].Name })
@@ -307,14 +274,14 @@ func diagnose(ctx context.Context, root string, opt options) (report, []string, 
 		view.Configuration.Plan.Changes = len(plan.Changes)
 	}
 	if planErr != nil {
-		view.Configuration.Plan.Error = clean(planErr.Error())
+		view.Configuration.Plan.Error = detail(planErr.Error())
 	}
 	if status.Running {
 		view.Runtime.PID = status.PID
 		view.Runtime.Detail = fmt.Sprintf("pid %d, %d backend(s)", status.PID, len(status.Backends))
 	}
 	if statusErr != nil {
-		view.Runtime.Detail = clean(statusErr.Error())
+		view.Runtime.Detail = detail(statusErr.Error())
 	}
 
 	notes := make([]string, 0, len(warnings)+2)
@@ -335,10 +302,16 @@ func diagnose(ctx context.Context, root string, opt options) (report, []string, 
 	backends := map[string]broker.BackendStatus{}
 	if statusErr == nil {
 		for _, backend := range status.Backends {
-			backends[backend.Name] = backend
+			if previous, ok := backends[backend.Name]; !ok || previous.Compare(cfg.Servers[backend.Name]) != "stale" {
+				backends[backend.Name] = backend
+			}
 		}
 	}
 	if !filtered {
+		if slices.Contains(cfg.InvalidServers, opt.server) {
+			absent.Status = "INVALID CONFIGURATION"
+			absent.AuthMessage = "run agentcfg validate to inspect this definition"
+		}
 		view.Servers = append(view.Servers, absent)
 	} else {
 		for _, server := range servers {
@@ -364,15 +337,11 @@ func diagnose(ctx context.Context, root string, opt options) (report, []string, 
 		}
 	}
 	if statusErr == nil {
-		loaded := map[string]bool{}
-		for name := range cfg.Servers {
-			loaded[name] = true
-		}
 		for _, backend := range status.Backends {
 			if opt.server != "" && backend.Name != opt.server {
 				continue
 			}
-			if loaded[backend.Name] {
+			if _, loaded := cfg.Servers[backend.Name]; loaded || opt.harness != "" {
 				continue
 			}
 			view.Runtime.Backends = append(view.Runtime.Backends, backendReport{
@@ -388,11 +357,20 @@ func diagnose(ctx context.Context, root string, opt options) (report, []string, 
 		view.Actions = []string{}
 	}
 	if opt.network {
-		network, networkErr := collectNetwork(ctx, status, statusErr, opt, servers, filtered, absent)
+		network, networkErr := collectNetwork(ctx, cfg.Root, status, statusErr, opt, servers, filtered, absent)
 		if networkErr != nil {
 			return report{}, notes, networkErr
 		}
 		view.Network = &network
+		if probe := network.Probe; probe != nil && probe.Class != "ok" && len(view.Servers) == 1 {
+			item := &view.Servers[0]
+			failure := strings.ToUpper(probe.Class) + " ERROR"
+			if item.Status == "HEALTHY" {
+				item.Status = failure
+			} else {
+				item.Status += ", " + failure
+			}
+		}
 		if network.Contact != "" {
 			notes = append(notes, "network: "+network.Contact)
 		}
@@ -413,7 +391,7 @@ func chooseServers(cfg *config.Config, opt options) ([]config.Server, serverRepo
 				AuthMessage: "no loaded server matches this filter",
 			}, false
 		}
-		if !config.Allows(server.Harnesses, opt.harness) {
+		if !config.HarnessEnabled(cfg.Settings.Harnesses, opt.harness) || !config.Allows(server.Harnesses, opt.harness) {
 			return nil, serverReport{
 				Name:        opt.server,
 				Status:      "NOT ENABLED",
@@ -430,7 +408,7 @@ func chooseServers(cfg *config.Config, opt options) ([]config.Server, serverRepo
 	servers := make([]config.Server, 0, len(names))
 	for _, name := range names {
 		server := cfg.Servers[name]
-		if config.Allows(server.Harnesses, opt.harness) {
+		if config.HarnessEnabled(cfg.Settings.Harnesses, opt.harness) && config.Allows(server.Harnesses, opt.harness) {
 			servers = append(servers, server)
 		}
 	}
@@ -439,24 +417,27 @@ func chooseServers(cfg *config.Config, opt options) ([]config.Server, serverRepo
 
 func presentServer(server config.Server, summary auth.Summary, backend *broker.BackendStatus, clean func(string) string) serverReport {
 	status, actions, generation := serverStatus(server, summary, backend)
+	if status == "HEALTHY" && server.Type == "stdio" && backend == nil {
+		if _, err := upstream.ResolveExecutable(server); err != nil {
+			status = "EXECUTABLE UNAVAILABLE"
+		}
+	}
 	view := serverReport{
-		Name:       server.Name,
-		Status:     status,
-		Type:       server.Type,
-		AuthState:  string(summary.State),
-		Generation: generation,
-		Actions:    actions,
-		Command:    clean(server.Command),
-		Args:       cleanList(clean, server.Args),
-		Env:        redactMap(server.Env, clean),
-		Headers:    redactMap(server.Headers, clean),
+		Name:          server.Name,
+		Status:        status,
+		Type:          server.Type,
+		AuthState:     string(summary.State),
+		Generation:    generation,
+		Actions:       actions,
+		ArgumentCount: len(server.Args),
+		Env:           redactMap(server.Env),
+		Headers:       redactMap(server.Headers),
 	}
 	if summary.State != auth.SummaryNotManaged {
 		view.AuthMessage = clean(summary.Message)
 	}
 	if server.URL != "" {
 		view.Host = urlHost(server.URL)
-		view.URL = clean(redactURL(server.URL))
 	}
 	return view
 }
@@ -482,7 +463,7 @@ func serverStatus(server config.Server, summary auth.Summary, backend *broker.Ba
 		labels = append(labels, "LOGIN REQUIRED")
 		command := summary.LoginCommand
 		if command == "" {
-			command = "agentcfg auth login " + server.Name
+			command = auth.LoginCommandFor(server.Name)
 		}
 		actions = append(actions, command)
 	case auth.SummaryStoreUnavailable, auth.SummaryStoreError:
@@ -494,22 +475,14 @@ func serverStatus(server config.Server, summary auth.Summary, backend *broker.Ba
 	}
 	generation := ""
 	if backend != nil {
-		switch {
-		case backend.ConfigID == "":
-			generation = "unknown"
-		default:
-			id, err := broker.ConfigID(server)
-			if err != nil || id == backend.ConfigID {
-				if err != nil {
-					generation = "unknown"
-				} else {
-					generation = "current"
-				}
-			} else {
-				generation = "stale"
-				labels = append(labels, "RESTART REQUIRED")
-				actions = append(actions, "agentcfg restart "+server.Name)
+		generation = backend.Compare(server)
+		if generation == "stale" {
+			labels = append(labels, "RESTART REQUIRED")
+			prefix := "agentcfg restart "
+			if strings.HasPrefix(server.Name, "-") {
+				prefix += "-- "
 			}
+			actions = append(actions, prefix+auth.ServerArgument(server.Name, runtime.GOOS))
 		}
 	}
 	if len(labels) == 0 {
@@ -609,6 +582,9 @@ func writeConfiguration(b *strings.Builder, view report) {
 		if plugin.Fault != "" {
 			fmt.Fprintf(b, "       fault: %s\n", plugin.Fault)
 		}
+		if len(plugin.Unsupported) > 0 {
+			fmt.Fprintf(b, "       unsupported: %s\n", strings.Join(plugin.Unsupported, ", "))
+		}
 		if len(plugin.Hooks) > 0 {
 			fmt.Fprintf(b, "       hooks: %s\n", strings.Join(plugin.Hooks, ", "))
 		}
@@ -677,14 +653,8 @@ func writeServers(b *strings.Builder, view report, full bool) {
 		if !full {
 			continue
 		}
-		if server.URL != "" {
-			fmt.Fprintf(b, "       url: %s\n", server.URL)
-		}
-		if server.Command != "" {
-			fmt.Fprintf(b, "       command: %s\n", server.Command)
-		}
-		for _, arg := range server.Args {
-			fmt.Fprintf(b, "       arg: %s\n", arg)
+		if server.ArgumentCount > 0 {
+			fmt.Fprintf(b, "       %d argument(s) redacted\n", server.ArgumentCount)
 		}
 		for _, item := range server.Env {
 			fmt.Fprintf(b, "       env %s=%s\n", item.Name, item.Value)
@@ -727,12 +697,15 @@ func writeNetwork(b *strings.Builder, network networkReport) {
 	}
 	for _, cert := range network.Certificates {
 		if cert.Set {
-			fmt.Fprintf(b, "  %s %s: set (%s)\n", markInfo, cert.Name, cert.BaseName)
+			fmt.Fprintf(b, "  %s %s: set (%s) %s\n", markInfo, cert.Name, cert.BaseName, cert.Status)
 			continue
 		}
 		fmt.Fprintf(b, "  %s %s: unset\n", markInfo, cert.Name)
 	}
 	for _, server := range network.ServerProxies {
+		if server.Route != "" {
+			fmt.Fprintf(b, "  %s %s route: %s\n", markInfo, server.Name, server.Route)
+		}
 		for _, variable := range server.Variables {
 			fmt.Fprintf(b, "  %s %s %s: server %s, process %s", markInfo, server.Name, variable.Name, endpointText(variable.Server, variable.ServerHost), endpointText(variable.Process, variable.ProcessHost))
 			if variable.HostsDiffer {

@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,16 @@ import (
 
 	"agentcfg/internal/config"
 )
+
+func syncTestRoot(t *testing.T) string {
+	t.Helper()
+	// Ownership keys use physical paths even when the runner's temp directory is an alias.
+	root, err := normalizeScopeRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
 
 func mustApply(t *testing.T, cfg *config.Config, opts Options) *Plan {
 	t.Helper()
@@ -113,7 +124,7 @@ func TestOnlyCategoryLeavesOtherOwnership(t *testing.T) {
 }
 
 func TestHarnessFilterLeavesOtherHarnesses(t *testing.T) {
-	root := t.TempDir()
+	root := syncTestRoot(t)
 	skill := filepath.Join(root, ".agentcfg", "skills", "review")
 	writeTestFile(t, filepath.Join(skill, "SKILL.md"), skillDoc("review", "Review.\n"))
 	cfg := &config.Config{
@@ -248,8 +259,94 @@ func TestSkillFilterPreservesOtherSkills(t *testing.T) {
 	}
 }
 
+func TestNamedSelectionSkipsUnrelatedConflicts(t *testing.T) {
+	cfg, opts := cursorPair(t)
+	opts.Scope = "user"
+	cfg.Settings.Harnesses = []string{"codex"}
+	writeTestFile(t, filepath.Join(cfg.Root, ".agentcfg", "AGENTS.md"), "Shared.\n")
+	initial := mustApply(t, cfg, opts)
+	instructions := filepath.Join(cfg.Root, ".codex", "AGENTS.md")
+	mcp := nativeMCP(cfg.Root, "codex")
+	notes := filepath.Join(cfg.Root, ".codex", "skills", "notes")
+	writeTestFile(t, instructions, "Manual instructions.\n")
+	writeTestFile(t, filepath.Join(notes, "SKILL.md"), "Manual notes.\n")
+
+	opts.Server = "alpha"
+	delete(cfg.Servers, "alpha")
+	after := mustApply(t, cfg, opts)
+	if len(after.Changes) != 1 || after.Changes[0].Path != mcp || after.state.Configs[mcp]["alpha"] != "" {
+		t.Fatal("server selection did not restrict changes to removing alpha")
+	}
+	writeTestFile(t, mcp, "manual invalid TOML [")
+	opts.Server, opts.Skill = "", "review"
+	writeTestFile(t, filepath.Join(cfg.Skills[0].Path, "SKILL.md"), skillDoc("review", "Updated.\n"))
+	final := mustApply(t, cfg, opts)
+	if len(final.Changes) != 1 || filepath.Base(final.Changes[0].Path) != "review" {
+		t.Fatal("skill selection did not restrict changes to review")
+	}
+	if readText(t, mcp) != "manual invalid TOML [" || readText(t, instructions) != "Manual instructions.\n" || readText(t, filepath.Join(notes, "SKILL.md")) != "Manual notes.\n" {
+		t.Fatal("an unrelated edit was overwritten")
+	}
+	if final.state.Blocks[mcp] != after.state.Blocks[mcp] || final.state.Configs[mcp]["beta"] != initial.state.Configs[mcp]["beta"] ||
+		final.state.Skills[notes] != initial.state.Skills[notes] || final.state.Instructions[instructions] != initial.state.Instructions[instructions] {
+		t.Fatal("ownership changed outside the selection")
+	}
+}
+
+func TestPluginSelectionUsesSourceIDs(t *testing.T) {
+	cfg, opts := cursorPair(t)
+	plugin := "team." + strings.Repeat("x", 59)
+	cfg.Skills[0].Name = plugin + ".review"
+	cfg.Skills[1].Name = plugin + ".helpers.notes"
+	standalone, managed := plugin+".local", plugin+".api.test"
+	cfg.Servers[standalone] = config.Server{Name: standalone}
+	cfg.Servers[managed] = config.Server{Name: managed, Plugin: plugin}
+	initial := mustApply(t, cfg, opts)
+	mcp := nativeMCP(cfg.Root, "cursor")
+	notes := filepath.Join(cfg.Root, ".cursor", "skills", "notes")
+	cfg.Servers = nil
+	cfg.Skills = nil
+	opts.Plugin, opts.Skill = plugin, "review"
+	skills := mustApply(t, cfg, opts)
+	if len(skills.Changes) != 1 || filepath.Base(skills.Changes[0].Path) != "review" || skills.state.ConfigPlugins[mcp][managed] != plugin {
+		t.Fatal("relative skill selection did not preserve the plugin MCP provider")
+	}
+	opts.Skill = ""
+	after := mustApply(t, cfg, opts)
+	if after.state.Configs[mcp][managed] != "" || after.state.Configs[mcp][standalone] != initial.state.Configs[mcp][standalone] ||
+		after.state.Skills[notes] != initial.state.Skills[notes] || !strings.Contains(readText(t, mcp), standalone) {
+		t.Fatal("plugin selection matched a shared name prefix instead of the provider")
+	}
+}
+
+func TestLegacySkillOwnershipCannotBeInferredFromDestination(t *testing.T) {
+	cfg, opts := cursorPair(t)
+	initial := mustApply(t, cfg, opts)
+	dest := filepath.Join(cfg.Root, ".cursor", "skills", "review")
+	legacy := initial.state.Skills[dest]
+	legacy.Name = ""
+	initial.state.Skills[dest] = legacy
+	data, err := json.Marshal(initial.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, initial.statePath, string(data))
+	opts.Skill = "review"
+	cfg.Skills = nil
+	if plan := mustApply(t, cfg, opts); len(plan.Changes) != 0 || plan.state.Skills[dest] != legacy {
+		t.Fatal("folder name authorized deletion of an unidentified skill")
+	}
+	replacement := filepath.Join(cfg.Root, ".agentcfg", "plugins", "kit", "skills", "review")
+	writeTestFile(t, filepath.Join(replacement, "SKILL.md"), skillDoc("review", "Replacement.\n"))
+	opts.Skill = "kit.review"
+	cfg.Skills = []config.Skill{{Name: opts.Skill, Path: replacement}}
+	if _, err := BuildPlan(cfg, opts); err == nil || !strings.Contains(err.Error(), "cannot verify") {
+		t.Fatalf("new source claimed an unidentified destination: %v", err)
+	}
+}
+
 func TestPluginFilterLimitsSkillAndMCP(t *testing.T) {
-	root := t.TempDir()
+	root := syncTestRoot(t)
 	demoSkill := filepath.Join(root, ".agentcfg", "plugins", "demo", "skills", "review")
 	otherSkill := filepath.Join(root, ".agentcfg", "plugins", "other", "skills", "note")
 	localSkill := filepath.Join(root, ".agentcfg", "skills", "notes")
@@ -262,8 +359,8 @@ func TestPluginFilterLimitsSkillAndMCP(t *testing.T) {
 	cfg := &config.Config{
 		Root: root,
 		Servers: map[string]config.Server{
-			"demo.tool":  {Name: "demo.tool", Type: "stdio", Command: "demo", Sharing: "shared", Source: demoMCP},
-			"other.tool": {Name: "other.tool", Type: "stdio", Command: "other", Sharing: "shared", Source: otherMCP},
+			"demo.tool":  {Name: "demo.tool", Plugin: "demo", Type: "stdio", Command: "demo", Sharing: "shared", Source: demoMCP},
+			"other.tool": {Name: "other.tool", Plugin: "other", Type: "stdio", Command: "other", Sharing: "shared", Source: otherMCP},
 			"local":      {Name: "local", Type: "stdio", Command: "local", Sharing: "shared", Source: localMCP},
 		},
 		Skills: []config.Skill{
@@ -278,7 +375,7 @@ func TestPluginFilterLimitsSkillAndMCP(t *testing.T) {
 	writeTestFile(t, filepath.Join(demoSkill, "SKILL.md"), skillDoc("review", "Demo updated.\n"))
 	delete(cfg.Servers, "demo.tool")
 	delete(cfg.Servers, "other.tool")
-	cfg.Servers["demo.extra"] = config.Server{Name: "demo.extra", Type: "stdio", Command: "extra", Sharing: "shared", Source: demoMCP}
+	cfg.Servers["demo.extra"] = config.Server{Name: "demo.extra", Plugin: "demo", Type: "stdio", Command: "extra", Sharing: "shared", Source: demoMCP}
 	cfg.Skills = []config.Skill{{Name: "demo.review", Path: demoSkill}, {Name: "notes", Path: localSkill}}
 	opts.Plugin = "demo"
 	plan := mustApply(t, cfg, opts)
@@ -309,7 +406,7 @@ func TestPluginFilterLimitsSkillAndMCP(t *testing.T) {
 }
 
 func TestInstructionSelectionPreservesOtherCategories(t *testing.T) {
-	home := t.TempDir()
+	home := syncTestRoot(t)
 	source := filepath.Join(home, ".agentcfg", "AGENTS.md")
 	writeTestFile(t, source, "# Shared\nOriginal.\n")
 	cfg := &config.Config{
@@ -343,7 +440,7 @@ func TestInstructionSelectionPreservesOtherCategories(t *testing.T) {
 }
 
 func TestHarnessFilterLeavesOtherInstructions(t *testing.T) {
-	home := t.TempDir()
+	home := syncTestRoot(t)
 	source := filepath.Join(home, ".agentcfg", "AGENTS.md")
 	writeTestFile(t, source, "# Shared\nOriginal.\n")
 	cfg := &config.Config{
@@ -370,7 +467,7 @@ func TestHarnessFilterLeavesOtherInstructions(t *testing.T) {
 
 func cursorPair(t *testing.T) (*config.Config, Options) {
 	t.Helper()
-	root := t.TempDir()
+	root := syncTestRoot(t)
 	review := filepath.Join(root, ".agentcfg", "skills", "review")
 	notes := filepath.Join(root, ".agentcfg", "skills", "notes")
 	writeTestFile(t, filepath.Join(review, "SKILL.md"), skillDoc("review", "Review.\n"))
@@ -392,7 +489,7 @@ func cursorPair(t *testing.T) (*config.Config, Options) {
 
 func twoServers(t *testing.T, harness string) (*config.Config, Options) {
 	t.Helper()
-	root := t.TempDir()
+	root := syncTestRoot(t)
 	cfg := &config.Config{
 		Root: root,
 		Servers: map[string]config.Server{

@@ -2,12 +2,12 @@ package broker
 
 import (
 	"context"
-	"net/url"
-	"regexp"
-	"strings"
+	"errors"
+	"os"
+	"os/exec"
 	"time"
 
-	"agentcfg/internal/config"
+	"agentcfg/internal/wire"
 )
 
 const (
@@ -15,23 +15,18 @@ const (
 	// Waiting starts once three consecutive starts have failed.
 	startBackoffAfter = 3
 	// The next start is refused once this many consecutive failures are recorded.
-	startSuspendAfter  = 8
-	maxStartErrorRunes = 160
+	startSuspendAfter = 8
 )
 
 var (
 	startBackoffUnit = time.Second
-	startBackoffCap  = 30 * time.Second
+	// Leave enough of the 15-second IPC handshake for launching the process.
+	startBackoffCap = 8 * time.Second
 	// startGate runs inside the single in-flight start for one backend key,
 	// after backoff and before the process is created. Production leaves it nil.
 	startGate func(context.Context, string) error
 	// startSleeper replaces the production timer. Production leaves it nil.
 	startSleeper func(context.Context, time.Duration) error
-)
-
-var (
-	bearerSecret     = regexp.MustCompile(`(?i)bearer\s+\S+`)
-	assignmentSecret = regexp.MustCompile(`(?i)\b(token|secret|password|api[_-]?key|access_token|refresh_token)=([^\s&]+)`)
 )
 
 // startBackoff is the delay before another start of a server that has already
@@ -54,39 +49,53 @@ func startBackoff(failures int) (delay time.Duration, refuse bool) {
 	return delay, false
 }
 
-func shortStartError(err error, server config.Server) string {
-	if err == nil {
-		return ""
-	}
-	text := redactSecrets(err.Error(), server)
-	text = strings.Join(strings.Fields(text), " ")
-	runes := []rune(text)
-	if len(runes) > maxStartErrorRunes {
-		text = string(runes[:maxStartErrorRunes])
-	}
-	return text
+type retryState struct {
+	failures int
+	retryAt  time.Time
 }
 
-func redactSecrets(text string, server config.Server) string {
-	replace := func(secret string) {
-		if len(secret) < 4 {
-			return
-		}
-		text = strings.ReplaceAll(text, secret, "[redacted]")
+func (r *retryState) failed() {
+	r.failures++
+	delay, suspended := startBackoff(r.failures)
+	if suspended {
+		delay = time.Minute
 	}
-	for _, value := range server.Env {
-		replace(value)
+	r.retryAt = time.Now().Add(delay)
+}
+
+func (r retryState) suspended() bool {
+	return r.failures >= startSuspendAfter && time.Now().Before(r.retryAt)
+}
+
+func (b *backend) handshakePaused(state *retryState, p *peer, message wire.Message) bool {
+	b.mu.Lock()
+	paused := time.Now().Before(state.retryAt)
+	b.mu.Unlock()
+	if paused {
+		p.initialized.Store(0)
+		p.send(wire.Error(message.ID(), -32000, "MCP handshake temporarily paused after repeated failures; retry later"))
 	}
-	for _, value := range server.Headers {
-		replace(value)
+	return paused
+}
+
+func (b *backend) handshakeFailed(state *retryState, cause string) {
+	b.mu.Lock()
+	state.failed()
+	b.mu.Unlock()
+	b.recordError(cause)
+}
+
+// Only publish fixed categories. Paths, command arguments and remote errors
+// may contain unlabelled secrets that pattern matching cannot safely remove.
+func startErrorCategory(err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, exec.ErrNotFound):
+		return "MCP executable or directory missing"
+	case errors.Is(err, os.ErrPermission):
+		return "MCP startup permission denied"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "MCP startup timed out"
+	default:
+		return "MCP startup failed"
 	}
-	if parsed, err := url.Parse(server.URL); err == nil && parsed != nil && parsed.User != nil {
-		replace(parsed.User.Username())
-		if password, ok := parsed.User.Password(); ok {
-			replace(password)
-		}
-	}
-	text = bearerSecret.ReplaceAllString(text, "Bearer [redacted]")
-	text = assignmentSecret.ReplaceAllString(text, "$1=[redacted]")
-	return text
 }

@@ -50,10 +50,17 @@ func (p *Plan) planSharedSkills(c *config.Config, old manifest) error {
 	}
 	sort.Strings(ordered)
 	for _, path := range ordered {
+		previous, owned := old.Skills[path]
+		if p.selection.harness != "" || p.keepManagedSkill(previous) {
+			if owned {
+				p.state.Skills[path] = previous
+			}
+			continue
+		}
 		if err := ensureNoSymlinkParents(p.base, filepath.Dir(path)); err != nil {
 			return err
 		}
-		if previous := old.Skills[path]; previous.Fingerprint != "" {
+		if previous.Fingerprint != "" {
 			if err := p.planSkill(path, config.Skill{}, false, "", previous); err != nil {
 				return err
 			}

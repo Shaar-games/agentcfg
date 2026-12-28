@@ -45,7 +45,7 @@ func TestExecuteSkillDestinations(t *testing.T) {
 		"Destinations:",
 		"  claude-code: Not selected",
 		"  codex: Not selected [requested]",
-		"  cursor: Installed",
+		"  cursor: Not installed",
 		"  opencode: Not selected",
 		"  gemini: Not selected",
 	} {
@@ -61,8 +61,8 @@ func TestExecuteSkillDestinations(t *testing.T) {
 	if err := Execute(context.Background(), root, []string{"skill", "review", "--harness=cursor"}, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout.String(), "  cursor: Installed [requested]") {
-		t.Fatalf("requested installed harness was not marked:\n%s", stdout.String())
+	if !strings.Contains(stdout.String(), "  cursor: Not installed [requested]") {
+		t.Fatalf("requested unsynced harness was not marked:\n%s", stdout.String())
 	}
 }
 
@@ -114,7 +114,7 @@ func TestExecuteMCPFilterAndRedaction(t *testing.T) {
 		"Sharing: isolated",
 		"Installation: directory",
 		"Source path: " + cfg.Servers["local"].Source,
-		"  cursor: Installed",
+		"  cursor: Not installed",
 		"  codex: Not selected [requested]",
 		"Absent from codex: harness filter",
 	} {
@@ -148,7 +148,7 @@ func TestExecuteMCPFilterAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	oauth := stdout.String()
-	if !strings.Contains(oauth, "Host: auth.example.test") || !strings.Contains(oauth, "  cursor: Installed [requested]") {
+	if !strings.Contains(oauth, "Host: auth.example.test") || !strings.Contains(oauth, "  cursor: Not installed [requested]") {
 		t.Fatalf("oauth report:\n%s", oauth)
 	}
 	for _, secret := range []string{"oauth-client-id-secret", "OAUTH_CLIENT_SECRET_NAME", "issuer.example.test", "127.0.0.1"} {
@@ -211,7 +211,7 @@ func TestExecutePluginFromLoad(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Execute(context.Background(), root, []string{"explain", "skill", "demo.review", "--harness", "codex"}, &stdout, io.Discard); err != nil {
+	if err := Execute(context.Background(), root, []string{"explain", "skill", "review", "--harness", "codex"}, &stdout, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	output := stdout.String()
@@ -223,7 +223,7 @@ func TestExecutePluginFromLoad(t *testing.T) {
 		"Version: 9.9.9",
 		"Installation: directory",
 		"Source path: " + cfg.Skills[0].Path,
-		"  cursor: Installed",
+		"  cursor: Not installed",
 		"  codex: Not selected [requested]",
 	} {
 		if !strings.Contains(output, line) {
@@ -251,6 +251,42 @@ func TestExecutePluginFromLoad(t *testing.T) {
 			t.Fatalf("missing %q\n%s", line, mcp)
 		}
 	}
+}
+
+func TestExplainChecksNativeDestinations(t *testing.T) {
+	root := t.TempDir()
+	writeSkill(t, filepath.Join(root, ".agentcfg", "skills", "review"), "cursor")
+	dest := filepath.Join(root, ".cursor", "skills", "review")
+	writeSkill(t, dest, "cursor")
+	writeJSON(t, filepath.Join(root, ".agentcfg", "mcp.json"), map[string]any{
+		"mcpServers": map[string]any{"demo": map[string]any{"command": "inert"}},
+	})
+	writeJSON(t, filepath.Join(root, ".cursor", "mcp.json"), map[string]any{
+		"mcpServers": map[string]any{"demo": map[string]any{"command": "agentcfg", "args": []string{"connect", "--server", "demo", "--harness", "cursor"}}},
+	})
+	writeJSON(t, filepath.Join(root, ".claude.json"), map[string]any{
+		"mcpServers": map[string]any{"demo": map[string]any{"command": "foreign", "args": []string{"secret-value"}}},
+	})
+	check := func(kind, name, want string) {
+		t.Helper()
+		var out bytes.Buffer
+		err := Execute(context.Background(), root, []string{kind, name}, &out, io.Discard)
+		if err != nil || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "secret-value") {
+			t.Fatalf("want %q, got %s (%v)", want, out.String(), err)
+		}
+	}
+	check("skill", "review", "cursor: Installed")
+	writeSkill(t, dest, "codex")
+	check("skill", "review", "cursor: Different content")
+	check("mcp", "demo", "cursor: Installed")
+	check("mcp", "demo", "claude-code: Native provider")
+	writeJSON(t, filepath.Join(root, ".codex", "plugins", "cache", "team", "helper", "local", "mcp.json"), map[string]any{
+		"mcpServers": map[string]any{"remote": map[string]any{"url": "https://example.test?token=secret-value"}},
+	})
+	if err := os.WriteFile(filepath.Join(root, ".codex", "config.toml"), []byte("[plugins.\"helper@team\"]\nenabled = true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("mcp", "remote", "Native plugin: codex helper@team")
 }
 
 func TestPluginMatchPrintsMetadata(t *testing.T) {
@@ -296,7 +332,7 @@ func TestPluginMatchPrintsMetadata(t *testing.T) {
 		"Version: 2.0.0",
 		"Installation: directory",
 		"Source path: " + filepath.Join(inner, "skills", "review"),
-		"  cursor: Installed",
+		"  cursor: Not installed",
 		"  codex: Not selected [requested]",
 	} {
 		if !strings.Contains(output, line) {
@@ -431,7 +467,7 @@ func TestWindowsJunctionSkill(t *testing.T) {
 		"Source: canonical",
 		"Installation: junction",
 		"Source path: " + cfg.Skills[0].Path,
-		"  cursor: Installed",
+		"  cursor: Not installed",
 	} {
 		if !strings.Contains(text, line) {
 			t.Fatalf("missing %q\n%s", line, text)
@@ -472,7 +508,7 @@ func TestWindowsJunctionPlugin(t *testing.T) {
 		"Display name: Junction Demo",
 		"Version: 4.0.0",
 		"Installation: junction",
-		"  cursor: Installed",
+		"  cursor: Not installed",
 		"  codex: Not selected [requested]",
 	} {
 		if !strings.Contains(text, line) {

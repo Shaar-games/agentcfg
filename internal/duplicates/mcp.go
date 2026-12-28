@@ -10,7 +10,9 @@ import (
 	"strconv"
 	"strings"
 
+	"agentcfg/internal/bootstrap"
 	"agentcfg/internal/config"
+	"agentcfg/internal/fsstate"
 )
 
 type mcpProvider struct {
@@ -19,14 +21,24 @@ type mcpProvider struct {
 	Path   string
 }
 
-func mcpSection(cfg *config.Config) string {
+func mcpSection(cfg *config.Config, native *bootstrap.Plan) string {
 	found := map[string][]mcpProvider{}
 	addFileProviders(cfg.Root, found)
 	addWarningProviders(cfg, found)
+	for _, entry := range native.Servers {
+		for _, origin := range entry.Origins {
+			if !origin.Inactive {
+				addNative(cfg, found, entry.NativeName, origin.Harness, origin.Source)
+			}
+		}
+	}
+	for _, plugin := range bootstrap.NativePluginServers(cfg.Root) {
+		addNative(cfg, found, plugin.Name, plugin.Harness+" plugin "+plugin.Plugin, plugin.Source)
+	}
 
 	names := make([]string, 0, len(found))
 	for name, providers := range found {
-		if len(providers) < 2 || !hasBothProviders(providers) {
+		if len(providers) < 2 {
 			continue
 		}
 		names = append(names, name)
@@ -55,10 +67,14 @@ func mcpSection(cfg *config.Config) string {
 		})
 		fmt.Fprintf(&b, "server %s\n", name)
 		var plugins []string
+		hasNative := false
 		for _, provider := range providers {
 			switch provider.Kind {
 			case "canonical":
 				fmt.Fprintf(&b, "  provider: canonical %s\n", provider.Path)
+			case "native":
+				hasNative = true
+				fmt.Fprintf(&b, "  provider: native %s %s\n", provider.Plugin, provider.Path)
 			default:
 				label := provider.Plugin
 				if label == "" {
@@ -70,9 +86,26 @@ func mcpSection(cfg *config.Config) string {
 				}
 			}
 		}
-		fmt.Fprintf(&b, "  recommendation: server %q is defined by both the canonical configuration and %s\n", name, pluginPhrase(plugins))
+		if hasNative {
+			fmt.Fprintf(&b, "  recommendation: choose either the native provider or AgentCFG for server %q before syncing\n", name)
+		} else {
+			fmt.Fprintf(&b, "  recommendation: server %q is defined by both the canonical configuration and %s\n", name, pluginPhrase(plugins))
+		}
 	}
 	return b.String()
+}
+
+func addNative(cfg *config.Config, found map[string][]mcpProvider, name, label, path string) {
+	server, ok := cfg.Servers[name]
+	if !ok {
+		return
+	}
+	source := mcpProvider{Kind: "canonical", Path: server.Source}
+	if server.Plugin != "" {
+		source.Kind, source.Plugin = "plugin", server.Plugin
+	}
+	addProvider(found, name, source)
+	addProvider(found, name, mcpProvider{Kind: "native", Plugin: label, Path: path})
 }
 
 func pluginPhrase(plugins []string) string {
@@ -84,19 +117,6 @@ func pluginPhrase(plugins []string) string {
 	default:
 		return "plugins " + strings.Join(plugins, ", ")
 	}
-}
-
-func hasBothProviders(providers []mcpProvider) bool {
-	canon, plugin := false, false
-	for _, provider := range providers {
-		switch provider.Kind {
-		case "canonical":
-			canon = true
-		default:
-			plugin = true
-		}
-	}
-	return canon && plugin
 }
 
 func addFileProviders(root string, found map[string][]mcpProvider) {
@@ -164,7 +184,7 @@ func addProvider(found map[string][]mcpProvider, name string, provider mcpProvid
 }
 
 func mcpNames(path string) []string {
-	data, err := os.ReadFile(path)
+	data, err := fsstate.ReadFile(path, "", 1<<20)
 	if err != nil {
 		return nil
 	}

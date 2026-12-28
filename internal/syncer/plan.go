@@ -48,11 +48,12 @@ type Change struct {
 }
 
 type manifest struct {
-	Version      int                          `json:"version"`
-	Configs      map[string]map[string]string `json:"configs"`
-	Skills       map[string]skillRecord       `json:"skills"`
-	Blocks       map[string]string            `json:"tomlBlocks,omitempty"`
-	Instructions map[string]string            `json:"instructions,omitempty"`
+	Version       int                          `json:"version"`
+	Configs       map[string]map[string]string `json:"configs"`
+	ConfigPlugins map[string]map[string]string `json:"configPlugins,omitempty"`
+	Skills        map[string]skillRecord       `json:"skills"`
+	Blocks        map[string]string            `json:"tomlBlocks,omitempty"`
+	Instructions  map[string]string            `json:"instructions,omitempty"`
 }
 
 type Plan struct {
@@ -75,7 +76,7 @@ type Plan struct {
 }
 
 func freshManifest() manifest {
-	return manifest{Version: 1, Configs: map[string]map[string]string{}, Skills: map[string]skillRecord{}, Blocks: map[string]string{}, Instructions: map[string]string{}}
+	return manifest{Version: 1, Configs: map[string]map[string]string{}, ConfigPlugins: map[string]map[string]string{}, Skills: map[string]skillRecord{}, Blocks: map[string]string{}, Instructions: map[string]string{}}
 }
 
 func readOptional(path string) ([]byte, bool, error) {
@@ -211,6 +212,11 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 		return nil, err
 	}
 	all := registry(base, opts.Scope)
+	if sel.harness != "" {
+		if _, err := selectTargets(all, []string{sel.harness}, opts.Scope); err != nil {
+			return nil, err
+		}
+	}
 	selected, err := selectTargets(all, c.Settings.Harnesses, opts.Scope)
 	if err != nil {
 		return nil, err
@@ -225,7 +231,7 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 		desired := map[string]map[string]any{}
 		if processMCP && selected[t.name] {
 			for name, server := range c.Servers {
-				if config.Allows(server.Harnesses, t.name) && p.selection.allowsServer(name, server) {
+				if config.Allows(server.Harnesses, t.name) && p.selection.allowsServer(name, server.Plugin) {
 					desired[name] = proxyEntry(t, opts.Binary, c.Root, name)
 				}
 			}
@@ -253,21 +259,7 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 				// An unselected, never-managed harness does not belong to this
 				// operation's write set. Its native directory may be a symlink,
 				// without making unrelated harnesses impossible to synchronize.
-				if err := ensureNoSymlinkParents(base, native.path); err != nil {
-					return nil, err
-				}
-				planned := desired
-				if !adopting {
-					hold, next, err := p.preparePreservedMCP(native, desired, old)
-					if err != nil {
-						return nil, err
-					}
-					if hold {
-						continue
-					}
-					planned = next
-				}
-				if err := p.planConfig(native, planned, old); err != nil {
+				if err := p.planConfig(native, desired, c, old); err != nil {
 					return nil, err
 				}
 			}
@@ -281,14 +273,8 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 			p.state.Skills[path] = record
 		}
 	} else if opts.Scope == "user" {
-		var sharedErr error
-		if p.limitSkillChanges() {
-			sharedErr = p.planSharedSkillsFiltered(c, old)
-		} else {
-			sharedErr = p.planSharedSkills(c, old)
-		}
-		if sharedErr != nil {
-			return nil, sharedErr
+		if err := p.planSharedSkills(c, old); err != nil {
+			return nil, err
 		}
 	}
 
@@ -322,16 +308,45 @@ func BuildPlan(c *config.Config, opts Options) (*Plan, error) {
 	return p, nil
 }
 
-func (p *Plan) planConfig(t target, desired map[string]map[string]any, old manifest) error {
+func (p *Plan) planConfig(t target, desired map[string]map[string]any, c *config.Config, old manifest) error {
+	editable, preserved := map[string]string{}, map[string]string{}
+	plugins := map[string]string{}
+	for name, hash := range old.Configs[t.path] {
+		plugin := old.ConfigPlugins[t.path][name]
+		current, loaded := c.Servers[name]
+		selected := p.selection.allowsServer(name, plugin) && (!loaded || p.selection.allowsServer(name, current.Plugin))
+		if _, wanted := desired[name]; !wanted && (p.blockManagedRemoval() || !selected) {
+			preserved[name] = hash
+			if plugin != "" {
+				plugins[name] = plugin
+			}
+		} else {
+			editable[name] = hash
+		}
+	}
+	for name := range desired {
+		if plugin := c.Servers[name].Plugin; plugin != "" {
+			plugins[name] = plugin
+		}
+	}
+	if len(plugins) > 0 {
+		p.state.ConfigPlugins[t.path] = plugins
+	}
 	read := readOptional
 	if p.adoption != nil && len(p.adoption.mcp[t.path]) != 0 {
 		read = p.readAdoptionFile
+	} else if len(desired) == 0 && len(editable) == 0 {
+		p.retainConfig(t.path, old)
+		return nil
+	}
+	if err := ensureNoSymlinkParents(p.base, t.path); err != nil {
+		return err
 	}
 	before, exists, err := read(t.path)
 	if err != nil {
 		return err
 	}
-	previous, adopted, err := p.adoptedMCP(t, before, old.Configs[t.path])
+	previous, adopted, err := p.adoptedMCP(t, before, editable)
 	if err != nil {
 		return fmt.Errorf("%s: %w", t.path, err)
 	}
@@ -346,7 +361,7 @@ func (p *Plan) planConfig(t target, desired map[string]map[string]any, old manif
 			}
 		}
 		var blockHash string
-		after, owned, blockHash, err = editTOML(input, desired, old.Configs[t.path], old.Blocks[t.path])
+		after, owned, blockHash, err = editTOML(input, desired, old.Configs[t.path], old.Blocks[t.path], preserved)
 		if blockHash != "" {
 			p.state.Blocks[t.path] = blockHash
 		}
@@ -359,6 +374,9 @@ func (p *Plan) planConfig(t target, desired map[string]map[string]any, old manif
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", t.path, err)
+	}
+	for name, hash := range preserved {
+		owned[name] = hash
 	}
 	if len(owned) != 0 {
 		p.state.Configs[t.path] = owned

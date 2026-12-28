@@ -90,6 +90,7 @@ const (
 	WarningSkill         WarningKind = "skill"
 	WarningInactive      WarningKind = "inactive"
 	WarningNativeRuntime WarningKind = "native-runtime"
+	WarningManagedProxy  WarningKind = "managed-proxy"
 	WarningAdvisory      WarningKind = "advisory"
 )
 

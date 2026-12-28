@@ -11,7 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"agentcfg/internal/config"
 	"agentcfg/internal/pathutil"
+
+	"github.com/gofrs/flock"
 )
 
 const (
@@ -26,6 +29,7 @@ const (
 //	plugin list
 //	plugin inspect <name>
 //	plugin update <name>
+//	plugin migrate <name>
 //	plugin uninstall <name>
 //
 // root is the canonical source root. Provenance is stored only in
@@ -47,6 +51,30 @@ func Execute(ctx context.Context, root string, args []string, stdout, stderr io.
 	if len(args) < 2 || args[0] != "plugin" {
 		return usage()
 	}
+	// Serialize publishing, migration and provenance changes with sync --apply.
+	switch args[1] {
+	case "install", "link", "update", "uninstall", "migrate":
+		dir := filepath.Join(root, ".agentcfg")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		for _, path := range []string{filepath.Join(dir, "sync.lock"), provenancePath(root)} {
+			info, err := os.Lstat(path)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if err == nil && (!info.Mode().IsRegular() || pathutil.IsRedirected(info)) {
+				return fmt.Errorf("expected a regular file at %s", path)
+			}
+		}
+		lock := flock.New(filepath.Join(dir, "sync.lock"))
+		defer lock.Close()
+		if ok, err := lock.TryLock(); err != nil {
+			return err
+		} else if !ok {
+			return errors.New("another operation is modifying the configuration")
+		}
+	}
 	switch args[1] {
 	case "install":
 		return installGit(ctx, root, args[2:], stdout)
@@ -66,19 +94,24 @@ func Execute(ctx context.Context, root string, args []string, stdout, stderr io.
 		if len(args) != 3 {
 			return errors.New("plugin update requires a name")
 		}
-		return updatePlugin(ctx, root, args[2], stdout, stderr)
+		return updatePlugin(ctx, root, args[2], stdout)
+	case "migrate":
+		if len(args) != 3 {
+			return errors.New("plugin migrate requires a name")
+		}
+		return migrateSkills(ctx, root, args[2], stdout)
 	case "uninstall":
 		if len(args) != 3 {
 			return errors.New("plugin uninstall requires a name")
 		}
-		return uninstallPlugin(root, args[2], stdout)
+		return uninstallPlugin(ctx, root, args[2], stdout)
 	default:
 		return fmt.Errorf("unknown plugin command %q", args[1])
 	}
 }
 
 func usage() error {
-	return errors.New("usage: plugin install <git-url> [--ref <branch-tag-or-commit>] | plugin link <path> | plugin list | plugin inspect <name> | plugin update <name> | plugin uninstall <name>")
+	return errors.New("usage: plugin install <git-url> [--ref <branch-tag-or-commit>] | plugin link <path> | plugin list | plugin inspect <name> | plugin update <name> | plugin migrate <name> | plugin uninstall <name>")
 }
 
 func normalizeRoot(root string) (string, error) {
@@ -167,27 +200,29 @@ func inspectPlugin(root, name string, stdout io.Writer) error {
 	if _, err := fmt.Fprintf(stdout, "installed: %s\ndestination: %s\n", rec.Installed, dest); err != nil {
 		return err
 	}
-	if manifest, err := readManifest(dest); err == nil {
-		if manifest.Version != "" {
-			if _, err := fmt.Fprintf(stdout, "version: %s\n", manifest.Version); err != nil {
-				return err
-			}
-		}
-		if manifest.Description != "" {
-			if _, err := fmt.Fprintf(stdout, "description: %s\n", manifest.Description); err != nil {
+	manifest, fault := config.CheckPlugin(root, dest)
+	for _, field := range []struct{ title, value string }{
+		{"schema", manifest.Schema}, {"version", manifest.Version}, {"display name", manifest.DisplayName},
+		{"description", manifest.Description}, {"icon", manifest.Icon}, {"license", manifest.License},
+		{"publisher privacy policy", manifest.PrivacyPolicyURL}, {"publisher terms of service", manifest.TermsOfServiceURL},
+		{"hooks (disabled)", strings.Join(manifest.Hooks, ", ")}, {"unsupported", strings.Join(manifest.Unsupported, ", ")},
+	} {
+		if field.value != "" {
+			if _, err := fmt.Fprintf(stdout, "%s: %s\n", field.title, field.value); err != nil {
 				return err
 			}
 		}
 	}
-	if err := loadProblems(root, name); err != nil {
-		if _, err := fmt.Fprintf(stdout, "fault: %s\n", err.Error()); err != nil {
-			return err
-		}
+	if fault == nil && manifest.Name != name {
+		fault = fmt.Errorf("plugin name changed to %q", manifest.Name)
 	}
-	return nil
+	if fault != nil {
+		_, err = fmt.Fprintf(stdout, "fault: %s\n", fault)
+	}
+	return err
 }
 
-func uninstallPlugin(root, name string, stdout io.Writer) error {
+func uninstallPlugin(ctx context.Context, root, name string, stdout io.Writer) error {
 	doc, err := loadProvenance(root)
 	if err != nil {
 		return err
@@ -207,10 +242,16 @@ func uninstallPlugin(root, name string, stdout io.Writer) error {
 	} else {
 		switch rec.Kind {
 		case kindLink:
+			if err := checkLink(dest, rec.Path); err != nil {
+				return err
+			}
 			if err := removeLink(dest); err != nil {
 				return err
 			}
 		case kindGit:
+			if err := (gitCLI{hooks: os.DevNull}).checkManaged(ctx, dest, rec); err != nil {
+				return err
+			}
 			if err := removeClone(dest); err != nil {
 				return err
 			}
@@ -226,7 +267,7 @@ func uninstallPlugin(root, name string, stdout io.Writer) error {
 }
 
 func pluginDest(root, name string) (string, error) {
-	if !validPluginName(name) {
+	if !config.ValidPluginName(name) || !filepath.IsLocal(name) {
 		return "", fmt.Errorf("invalid plugin name %q", name)
 	}
 	plugins := filepath.Join(root, ".agentcfg", "plugins")

@@ -204,10 +204,11 @@ not included in these status fields.
 
 ## Provenance, duplicates and MCP checks
 
-These commands only read canonical configuration. They do not start the broker,
-edit native harness files, or contact the network. `test` can start a configured
-stdio process and always closes it; streamable HTTP servers are reported and
-left uncontacted.
+`explain` and `duplicates` read user-level configuration and installation
+evidence. Neither command starts an MCP or edits harness files. The native
+plugin scan includes explicitly enabled Codex plugins with a single cached
+version and Claude Code user installations with a separate MCP file. Dynamic
+providers and ambiguous caches may be absent from the results.
 
 ```sh
 agentcfg explain skill swarm
@@ -217,6 +218,8 @@ agentcfg duplicates --skills
 agentcfg duplicates --mcp
 agentcfg test chrome-devtools
 agentcfg test --all
+agentcfg test --network gitlab
+agentcfg test --all --network
 ```
 
 `explain` prints the canonical or plugin source, the plugin version when the
@@ -225,40 +228,65 @@ values, headers and OAuth material are omitted. `duplicates` recommends a
 single source, prints a bounded diff when same-named skills differ, and never
 deletes a file. `--apply` is rejected. `test` reports configuration, executable,
 startup, transport, local authentication, initialization, `tools/list` and
-cleanup separately. A login requirement is a finding, not a failed process by
-itself. The child process is closed after every server, including when a step
-fails.
+cleanup separately. Each stdio test launches the configured command, which
+can itself access the network. Only test commands you trust. Streamable HTTP
+tests skip connection steps unless you pass `--network`. That option uses
+the configured transport, including headers and stored credentials. A test
+requests the tool list and closes the transport without invoking a tool.
 
 ## Diagnosis, plugins, and selective sync
 
 `agentcfg doctor` reads local configuration, plugin manifests, the sync plan,
 broker status, and stored authentication. It does not modify configuration and
-does not contact the network. `agentcfg doctor network` is the explicit network
-check. `agentcfg doctor --report` and `agentcfg export --redacted` mask tokens,
-passwords, API keys, authorization headers, and URL userinfo.
+does not contact MCP endpoints. A healthy local result describes local checks
+only. `doctor network` compares the terminal and broker proxy settings, reports
+certificate bundle settings and resolves each HTTP route locally. Adding
+`--server NAME` sends one GET to the configured endpoint without its query,
+URL user information, configured headers or OAuth credentials. The probe
+does not follow redirects. An endpoint can reject GET while accepting MCP POST.
+
+`doctor --report`, `doctor --json` and `export --redacted` omit command
+arguments, environment and header values, raw parser errors, URL paths and
+queries. Reports still identify servers, plugins, hosts and variable names.
+Review those identifiers before sharing outside your organization.
 
 ```sh
 agentcfg doctor
 agentcfg doctor --server chrome-devtools
+agentcfg doctor --harness codex
+agentcfg doctor --report
 agentcfg doctor --json
+agentcfg doctor network
 agentcfg doctor network --server infinite
 agentcfg export --redacted
 ```
 
-`agentcfg plugin` installs from a Git URL, links a local directory, and records
-provenance in `~/.agentcfg/plugin-sources.json`. A failed update returns the
-plugin to the last commit whose manifest still loads. Uninstall removes the
-managed checkout or link, not the external directory that was linked, and does
-not run sync. Plugin hooks are never executed.
+`plugin install` clones a Git repository from HTTPS, SSH (`git@host:path`)
+or a local repository. Use Git's credential manager for private repositories.
+`--ref` selects a branch, tag or commit. Updates validate the candidate in
+a temporary checkout before activating it. Local edits block replacement or
+removal of a managed clone. `plugin link` accepts a directory with a valid
+`plugin.json`, including a non-Git directory. It creates a Windows junction
+or a POSIX symlink. Editing the source changes the linked plugin immediately.
+
+Provenance is stored in `~/.agentcfg/plugin-sources.json`. Uninstall removes
+the managed checkout or link and preserves an external link target. Run
+`sync` to preview the effect on clients. Hooks remain disabled.
 
 ```sh
 agentcfg plugin install https://github.com/example/plugin.git --ref v1.2.3
 agentcfg plugin link .
 agentcfg plugin list
 agentcfg plugin inspect mdw-team-kit
+agentcfg duplicates --skills
+agentcfg plugin migrate mdw-team-kit
 agentcfg plugin update mdw-team-kit
 agentcfg plugin uninstall mdw-team-kit
 ```
+
+Migration is optional. It moves identical standalone skill directories to
+`~/.agentcfg/plugin-backups/`, leaving linked and differing copies untouched.
+Use `agentcfg sync --apply` after reviewing the changes.
 
 `sync --only`, `--plugin`, `--skill`, `--server`, and `--harness` leave every
 unselected owned entry in place, including its ownership record. A plugin that
@@ -267,15 +295,37 @@ fails to load does not cause managed skills or MCP entries to be removed.
 ```sh
 agentcfg sync --only mcp
 agentcfg sync --only skills
+agentcfg sync --only instructions
+agentcfg sync --harness codex
 agentcfg sync --plugin mdw-team-kit
+agentcfg sync --plugin mdw-team-kit --skill swarm
+agentcfg sync --skill swarm
 agentcfg sync --server chrome-devtools
 ```
 
+Preview is the default. Add `--apply` to write the selected changes. An edit
+inside Codex's single managed TOML block blocks a rewrite of that block.
+Legacy skill ownership records without a source ID are retained during
+selective pruning until a full sync can refresh them.
+
 `agentcfg restart <server>` and `agentcfg reload` talk to a broker that is
-already running. They do not start one. `reload --changed` restarts only
-processes whose configuration identity changed. `agentcfg logs` reads the
-broker log without starting a broker. `--follow` waits until the command is
-interrupted. `--since` accepts a Go duration such as `1h`.
+already running. Reload applies timeouts and clears retry delays.
+`reload --changed` also closes processes whose definitions changed or were
+removed. Restart closes the selected server's sessions. Affected clients must
+reconnect, which starts a fresh process on demand. No pending tool is replayed.
+
+`status --json` includes process age information, client counts by harness,
+initialization and protocol details, restart counts, startup averages and
+configuration freshness. `logs` reads the running broker's last 512 events
+from memory. Only broker-defined messages are recorded. The history and error
+counts reset when the broker exits. Filters can be combined.
+
+```sh
+agentcfg logs --server chrome-devtools --errors --since 1h
+agentcfg logs --follow
+agentcfg restart chrome-devtools
+agentcfg reload --changed
+```
 
 ## Shell completion
 
