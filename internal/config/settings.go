@@ -3,8 +3,8 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -19,7 +19,7 @@ func defaultSettings() Settings {
 func (l *loader) loadSettings() error {
 	path := filepath.Join(l.agents, "agentcfg.json")
 	data, err := readBounded(path)
-	if os.IsNotExist(err) {
+	if missingSource(path, err) {
 		return nil
 	}
 	if err != nil {
@@ -202,12 +202,18 @@ func parseOverrides(raw json.RawMessage, skills bool) (map[string]Override, erro
 		}
 		allowed := []string{"harnesses"}
 		if !skills {
-			allowed = append(allowed, "sharing", "oauth")
+			allowed = append(allowed, "sharing", "oauth", "proxy")
 		}
 		if err = allowFields(entry, allowed...); err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		override := Override{}
+		if raw, exists := entry["proxy"]; exists {
+			override.Proxy, err = parseProxy(raw)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+		}
 		if raw, exists := entry["oauth"]; exists {
 			override.OAuth, err = parseOAuth(raw)
 			if err != nil {
@@ -255,8 +261,22 @@ func (l *loader) applyOverrides() {
 		if override.OAuth != nil {
 			server.OAuth = override.OAuth
 		}
+		if len(override.Proxy) != 0 {
+			if server.Env == nil {
+				server.Env = make(map[string]string)
+			}
+			for existing := range server.Env {
+				if _, ok := override.Proxy[strings.ToUpper(existing)]; ok {
+					delete(server.Env, existing)
+				}
+			}
+			for key, value := range override.Proxy {
+				server.Env[key] = value
+			}
+		}
 		if err := validateServerOAuth(server); err != nil {
-			l.warn("serverOverrides."+name, err)
+			l.fault("serverOverrides."+name, err)
+			l.config.InvalidServers = append(l.config.InvalidServers, name)
 			delete(l.config.Servers, name)
 			continue
 		}

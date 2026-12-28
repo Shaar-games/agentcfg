@@ -17,6 +17,7 @@ import (
 )
 
 type skillRecord struct {
+	Name        string `json:"name,omitempty"`
 	Source      string `json:"source"`
 	SourceHash  string `json:"sourceHash"`
 	Fingerprint string `json:"fingerprint"`
@@ -101,8 +102,17 @@ func treeFingerprint(path string) (string, error) {
 }
 
 func (p *Plan) planSkills(t target, c *config.Config, selected bool, mode string, old manifest) error {
+	if !p.selection.skills || !p.selection.allowsHarness(t.name) {
+		if p.selection.skills {
+			p.retainSkillsUnder(t.skills, old)
+		}
+		return nil
+	}
 	desired := map[string]config.Skill{}
 	for _, skill := range c.Skills {
+		if !p.selection.allowsSkill(skill.Name) {
+			continue
+		}
 		destination := filepath.Join(t.skills, filepath.Base(skill.Path))
 		if filepath.Clean(destination) == filepath.Clean(skill.Path) {
 			if selected && !config.Allows(skill.Harnesses, t.name) {
@@ -117,16 +127,25 @@ func (p *Plan) planSkills(t target, c *config.Config, selected bool, mode string
 			return fmt.Errorf("skills %s and %s both install as %s; rename one at its source", other.Name, skill.Name, destination)
 		}
 		desired[destination] = skill
-
 	}
 	paths := map[string]bool{}
 	for path := range desired {
 		paths[path] = true
 	}
-	for path := range old.Skills {
-		if filepath.Dir(path) == t.skills {
-			paths[path] = true
+	for path, previous := range old.Skills {
+		if filepath.Dir(path) != t.skills {
+			continue
 		}
+		if p.keepManagedSkill(previous) {
+			if _, wanted := desired[path]; !wanted {
+				p.state.Skills[path] = previous
+				continue
+			}
+			if previous.Name != "" && previous.Name != desired[path].Name {
+				return fmt.Errorf("skill %q already owns destination %s outside this selection", previous.Name, path)
+			}
+		}
+		paths[path] = true
 	}
 	if p.adoption != nil {
 		for path := range p.adoption.skills {
@@ -205,6 +224,9 @@ func (p *Plan) planSkill(destination string, skill config.Skill, wanted bool, mo
 	if err != nil {
 		return err
 	}
+	if previous.Name == "" && previous.Source != "" && p.keepManagedSkill(previous) && !sameAdoptionPath(source, previous.Source) {
+		return fmt.Errorf("cannot verify the selected skill owns %s; run a full sync first", destination)
+	}
 	rel, err := filepath.Rel(source, destination)
 	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("refusing to copy a skill into itself: %s", destination)
@@ -238,11 +260,11 @@ func (p *Plan) planSkill(destination string, skill config.Skill, wanted bool, mo
 		adoption.TreeSHA256 = nativeHash
 		p.Warnings = append(p.Warnings, fmt.Sprintf("explicitly adopt existing native skill %q for %s (%s)", skill.Name, adoption.Harness, destination))
 	}
-	record := skillRecord{Source: source, SourceHash: sourceHash, Mode: mode}
+	record := skillRecord{Name: skill.Name, Source: source, SourceHash: sourceHash, Mode: mode}
 	p.state.Skills[destination] = record
 	compatibleMode := mode == "auto" || mode == previous.Mode
 	if adoption.CanonicalName == "" && exists && compatibleMode && previous.Source == source && (previous.Mode == "symlink" || previous.SourceHash == sourceHash) {
-		previous.SourceHash = sourceHash
+		previous.Name, previous.SourceHash = skill.Name, sourceHash
 		p.state.Skills[destination] = previous
 		return nil
 	}

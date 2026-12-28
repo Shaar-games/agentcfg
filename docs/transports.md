@@ -21,6 +21,21 @@ writers cannot be interrupted through the `io.Writer` interface. The transport
 never closes that supplied writer. `PID()` is the actual direct process PID for
 stdio and zero for HTTP.
 
+## Shared starts and recovery
+
+The broker starts an upstream when a client connects. Concurrent connections
+with matching definitions and working directories share the pending start.
+The first successful legacy initialization supplies the result for later
+clients. An initial client disconnect does not cancel the shared handshake.
+Modern discovery remains scoped to the requesting client.
+
+Consecutive start failures trigger delays of 1, 2, 4, 8 and 8 seconds
+starting after failure three. After failure eight, retries pause for one
+minute. Repeated handshake failures also have a cooldown. A new definition,
+an explicit restart or reload, or a successful CLI login releases the
+corresponding delay. Existing connections are never used to replay a tool
+call after an ambiguous failure.
+
 ## Stdio
 
 The executable and argument array are separate. Native executables are launched
@@ -80,6 +95,9 @@ physical newlines, invalid UTF-8, oversized input and an unterminated final line
 fail the read. Earlier valid lines remain readable before that error. Child
 stderr stays separate from protocol stdout. Delimiter scanning visits each
 received byte once, including when large messages arrive in small pipe reads.
+When stdout closes unexpectedly or fails to deliver a JSON-RPC frame, the
+broker log identifies the server, launcher filename and PID. The diagnostic
+excludes message contents, command arguments and environment values.
 
 ### Windows batch wrappers
 

@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+
+	"agentcfg/internal/config"
 )
 
 func environmentKey(key string) string {
@@ -85,6 +87,20 @@ func workingDirectory(cwd string) (string, error) {
 		return "", errors.New("MCP working directory does not exist or is not a directory")
 	}
 	return cwd, nil
+}
+
+// ResolveExecutable checks the same PATH and working directory as startStdio
+// without launching the server or creating plugin data directories.
+func ResolveExecutable(s config.Server) (string, error) {
+	env, err := mergeEnvironment(os.Environ(), s.Env)
+	if err != nil {
+		return "", err
+	}
+	cwd, err := filepath.Abs(s.Cwd)
+	if err != nil {
+		return "", err
+	}
+	return resolveCommand(s.Command, cwd, env)
 }
 
 func resolveCommand(command, cwd string, env []string) (string, error) {

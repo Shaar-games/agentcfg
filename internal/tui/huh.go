@@ -518,7 +518,7 @@ func RunMenu(ctx context.Context, root string, input io.Reader, output io.Writer
 			return err
 		}
 		choice, err := s.selectAction("agentcfg  ·  Configuration", authenticationNotice(authentication),
-			overviewNavigationOptions(cfg, len(discoverPlugins(root, cfg)))...)
+			overviewNavigationOptions(cfg, len(cfg.Plugins))...)
 		if isCancelled(err) {
 			return nil
 		}
@@ -853,14 +853,18 @@ func (s interfaceSession) showPlugins() error {
 	if err != nil {
 		return err
 	}
-	items := discoverPlugins(s.root, cfg)
+	items := discoverPlugins(cfg)
 	rows := make([]navigationStatus, 0, len(items))
 	for _, p := range items {
 		detail := ""
 		if !p.Valid {
 			detail = "warning"
 		}
-		rows = append(rows, navigationStatus{title: safeHuhText(p.Name), columns: []string{fmt.Sprintf("%d / %d", p.MCP, p.Skills), detail}, id: p.Path})
+		title := p.Name
+		if strings.TrimSpace(p.DisplayName) != "" {
+			title = p.DisplayName + " (" + p.Name + ")"
+		}
+		rows = append(rows, navigationStatus{title: safeHuhText(title), columns: []string{fmt.Sprintf("%d / %d", p.MCP, p.Skills), detail}, id: p.Path})
 	}
 	choices := statusNavigationOptions(rows)
 	choices = append(choices, huh.NewOption("Back", "back"))
@@ -877,7 +881,7 @@ func (s interfaceSession) showPlugins() error {
 		}
 		for _, p := range items {
 			if p.Path == choice {
-				info := fmt.Sprintf("Path: %s\nDescription: %s\nMCP servers: %d\nSkills: %d\nStatus: %t\n%s", p.Path, p.Description, p.MCP, p.Skills, p.Valid, p.Problem)
+				info := fmt.Sprintf("Path: %s\nDescription: %s\nMCP servers: %d\nSkills: %d\nStatus: %t\n%s", p.Path, p.Description, p.MCP, p.Skills, p.Valid, p.Fault)
 				if err := s.note("Plugin "+p.Name, info); err != nil {
 					return err
 				}

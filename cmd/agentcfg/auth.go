@@ -95,6 +95,9 @@ func runAuth(ctx context.Context, home string, args []string, input io.Reader, o
 		if err := auth.Login(ctx, server, opts); err != nil {
 			return err
 		}
+		if err := broker.Authenticated(ctx, home, name); err != nil {
+			fmt.Fprintln(diagnostics, "warning: credentials saved, but the running broker could not resume retries")
+		}
 		_, err = fmt.Fprintf(output, "OAuth login completed for %s; encrypted credentials saved.\n", name)
 		return err
 	}

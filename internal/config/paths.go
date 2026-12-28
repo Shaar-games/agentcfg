@@ -13,6 +13,16 @@ func resolveExisting(path string) (string, error) {
 	return pathutil.Resolve(path)
 }
 
+// A dangling source link is a load failure. Treating it as a deletion would
+// let sync prune the last working entries.
+func missingSource(path string, err error) bool {
+	if !os.IsNotExist(err) {
+		return false
+	}
+	_, linkErr := os.Lstat(path)
+	return os.IsNotExist(linkErr)
+}
+
 func requireDirectory(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {

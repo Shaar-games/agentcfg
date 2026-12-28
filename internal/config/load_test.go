@@ -486,6 +486,24 @@ func directoryLink(t *testing.T, target, link string) {
 	}
 }
 
+func TestDanglingPluginRootIsALoadFailure(t *testing.T) {
+	home, target := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".agentcfg"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	directoryLink(t, target, filepath.Join(home, ".agentcfg", "plugins"))
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.LoadFaults) == 0 {
+		t.Fatal("broken plugins link treated as an empty inventory")
+	}
+}
+
 func TestPluginExplicitDirectoryLinksAndDedicatedData(t *testing.T) {
 	for _, component := range []string{"command", "cwd", "skills", "skill-assets", "data"} {
 		t.Run(component, func(t *testing.T) {

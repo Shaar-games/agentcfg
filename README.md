@@ -47,6 +47,7 @@ The binary is installed in `~/.local/bin`. Installation does **not** modify any 
 agentcfg init           # Discover existing user-level harnesses, skills and MCPs
 agentcfg config         # Configure with arrow keys and Enter
 agentcfg list           # Browse configured items
+agentcfg doctor         # Check local configuration, ownership, broker and login state
 agentcfg sync           # Preview changes to native harness configuration
 ```
 
@@ -55,6 +56,12 @@ agentcfg sync           # Preview changes to native harness configuration
 Opening `agentcfg config` before setup offers to run `init`. Use `agentcfg restore --plain` to preview recovery to the pre-init state, then `agentcfg restore` to confirm. Native files are checked before restoration; canonical sources and backups are archived. [Recovery details](docs/cli.md#agentcfg-restore-return-to-the-pre-init-state).
 
 Use `agentcfg mcp`, `agentcfg skill` or `agentcfg harness` to jump directly to a section; plural aliases work too. `--plain` gives noninteractive output where supported.
+
+To investigate one server, start with `agentcfg doctor --server NAME`. Use
+`agentcfg explain mcp NAME` to check which clients receive it and
+`agentcfg logs --server NAME --errors` for recent broker errors.
+See the [CLI guide](docs/cli.md#diagnosis-plugins-and-selective-sync) for
+plugin installation, selective sync and explicit network checks.
 
 ## Sign in to an MCP server
 

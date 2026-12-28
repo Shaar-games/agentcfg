@@ -112,7 +112,7 @@ func startHTTPWithOAuth(parent context.Context, s config.Server, opts *auth.Opti
 	}
 	ctx, cancel := context.WithCancel(parent)
 	network := &http.Transport{
-		Proxy:                  http.ProxyFromEnvironment,
+		Proxy:                  config.ProxyForServer(s),
 		DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:      true,
 		MaxConnsPerHost:        httpRequestLimit + httpControlLimit + httpSubscriptionLimit + 1,

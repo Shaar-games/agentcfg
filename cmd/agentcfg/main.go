@@ -16,6 +16,11 @@ import (
 	"agentcfg/internal/broker"
 	"agentcfg/internal/completion"
 	"agentcfg/internal/config"
+	"agentcfg/internal/doctor"
+	"agentcfg/internal/duplicates"
+	"agentcfg/internal/explain"
+	"agentcfg/internal/mcptest"
+	"agentcfg/internal/pluginops"
 	"agentcfg/internal/syncer"
 	"agentcfg/internal/tui"
 	"agentcfg/internal/updater"
@@ -56,6 +61,11 @@ Setup and inspection:
   list                  Browse configured MCP servers, skills and harnesses
   validate              Validate the configuration
   sync                  Preview changes; --apply synchronizes native settings
+  explain               Show where a skill or MCP server comes from
+  duplicates            Report duplicate skills and MCP definitions
+  doctor                Diagnose configuration, the broker, and authentication
+  plugin                Install, link, inspect, migrate skills, update or remove a plugin
+  export                Write a redacted diagnostic report
 
 Runtime:
   connect               Stdio proxy for one MCP
@@ -63,6 +73,10 @@ Runtime:
   status                Show broker and process status
   stop                  Stop broker and managed MCP processes
   daemon                Run local IPC broker
+  test                  Check one configured MCP server, or all of them
+  restart               Restart one managed MCP process
+  reload                Reload broker configuration
+  logs                  Show the broker log
 
 Other:
   completion <shell>    Generate Bash, Zsh, Fish or PowerShell completion
@@ -127,6 +141,34 @@ Use agentcfg <command> --help for options.`)
 		return initialize(ctx, flags, root, args[1:], input, output)
 	case "sync":
 		return synchronize(ctx, flags, root, args[1:], input, output, diagnostics)
+	case "explain":
+		return explain.Execute(ctx, home, args[1:], output, diagnostics)
+	case "duplicates":
+		return duplicates.Execute(ctx, home, args[1:], output, diagnostics)
+	case "test":
+		return mcptest.Execute(ctx, home, args[1:], output, diagnostics)
+	case "doctor":
+		return doctor.Execute(ctx, home, args, output, diagnostics)
+	case "export":
+		return doctor.Export(ctx, home, args, output, diagnostics)
+	case "plugin":
+		return pluginops.Execute(ctx, home, args, output, diagnostics)
+	case "restart":
+		if err := flags.Parse(args[1:]); err != nil {
+			return helpResult(err)
+		}
+		if flags.NArg() != 1 || strings.TrimSpace(flags.Arg(0)) == "" {
+			return errors.New("usage: agentcfg restart <server>")
+		}
+		return broker.Restart(ctx, home, flags.Arg(0))
+	case "reload":
+		changed := flags.Bool("changed", false, "renew backends whose configuration changed")
+		if err := parse(flags, args[1:]); err != nil {
+			return helpResult(err)
+		}
+		return broker.Reload(ctx, home, *changed)
+	case "logs":
+		return runLogs(ctx, home, args[1:], output, diagnostics)
 	case "connect":
 		return runConnect(ctx, *root, args[1:], input, output, diagnostics, openBrowser)
 	case "daemon", "status", "stop", "list", "validate":
@@ -245,6 +287,7 @@ func inspectOrServe(ctx context.Context, command, root string, input io.Reader, 
 		if err != nil {
 			authenticationWarning = "Authentication status could not be inspected; run agentcfg validate to check the configuration."
 		} else {
+			status.Compare(cfg.Servers)
 			states, err = inspectAuthentication(ctx, cfg)
 			if err != nil {
 				return err
@@ -262,7 +305,7 @@ func inspectOrServe(ctx context.Context, command, root string, input io.Reader, 
 				if backend.Isolated {
 					mode = "isolated"
 				}
-				fmt.Fprintf(&body, "%s: %s, PID %d, %d client(s), %d pending\n", backend.Name, mode, backend.PID, backend.Clients, backend.Pending)
+				fmt.Fprintf(&body, "%s: %s, PID %d, %d client(s), %d pending, %s\n", backend.Name, mode, backend.PID, backend.Clients, backend.Pending, backend.Generation)
 			}
 			for _, state := range states {
 				fmt.Fprintf(&body, "\nMCP: %s\n", state.Name)
@@ -379,8 +422,26 @@ func synchronize(ctx context.Context, flags *flag.FlagSet, root *string, args []
 	scope := "user"
 	mode := flags.String("skill-mode", "copy", "copy (default), auto (symlink, copy fallback), or symlink")
 	binary := flags.String("binary", "", "absolute installed agentcfg binary path (defaults to current executable)")
+	var only repeatedFlag
+	flags.Var(&only, "only", "limit to mcp, skills, or instructions; repeat the flag or separate values with commas")
+	pluginName := flags.String("plugin", "", "limit changes to one plugin")
+	skillName := flags.String("skill", "", "limit changes to one skill")
+	serverName := flags.String("server", "", "limit MCP changes to one server")
+	harnessName := flags.String("harness", "", "limit native destinations to one harness")
 	if err := parse(flags, args); err != nil {
 		return helpResult(err)
+	}
+	var invalid string
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "server", "skill", "harness", "plugin":
+			if strings.TrimSpace(f.Value.String()) == "" {
+				invalid = f.Name
+			}
+		}
+	})
+	if invalid != "" {
+		return fmt.Errorf("--%s cannot be empty", invalid)
 	}
 	if *apply && *dryRun {
 		return errors.New("--apply and --dry-run are mutually exclusive")
@@ -389,7 +450,10 @@ func synchronize(ctx context.Context, flags *flag.FlagSet, root *string, args []
 	if err != nil {
 		return err
 	}
-	plan, err := syncer.BuildPlan(cfg, syncer.Options{Root: cfg.Root, Binary: *binary, Scope: scope, SkillMode: *mode})
+	plan, err := syncer.BuildPlan(cfg, syncer.Options{
+		Root: cfg.Root, Binary: *binary, Scope: scope, SkillMode: *mode,
+		Only: only, Plugin: *pluginName, Skill: *skillName, Server: *serverName, Harness: *harnessName,
+	})
 	if err != nil {
 		return err
 	}

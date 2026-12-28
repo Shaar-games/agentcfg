@@ -1,5 +1,7 @@
 package config
 
+import "slices"
+
 // Config is the resolved, validated canonical configuration of one source root.
 type Config struct {
 	Root     string
@@ -7,12 +9,38 @@ type Config struct {
 	Skills   []Skill
 	Settings Settings
 	Warnings []string
+	// LoadFaults are plugin or component loads that failed. Synchronization
+	// must not treat the resulting absence as an intentional deletion.
+	LoadFaults     []string
+	InvalidServers []string
+	// Plugins describes every discovered plugin directory, including failures.
+	Plugins []PluginSummary
+}
+
+// PluginSummary is safe to print. It records hook event names only, never
+// hook commands or other executable text.
+type PluginSummary struct {
+	Name              string
+	DisplayName       string
+	Description       string
+	PrivacyPolicyURL  string
+	TermsOfServiceURL string
+	Version           string
+	Schema            string
+	Path              string
+	License           string
+	Icon              string
+	Hooks             []string
+	Unsupported       []string
+	Fault             string
+	InstalledFrom     string
 }
 
 // Server is resolved before execution. Plugin paths and variables are expanded
 // by discovery, never by a shell. Name is the stable identifier in a harness.
 type Server struct {
 	Name      string            `json:"-"`
+	Plugin    string            `json:"-"`
 	Type      string            `json:"type"`
 	Command   string            `json:"command,omitempty"`
 	Args      []string          `json:"args,omitempty"`
@@ -52,9 +80,16 @@ type Runtime struct {
 }
 
 type Override struct {
-	Harnesses []string     `json:"harnesses,omitempty"`
-	Sharing   string       `json:"sharing,omitempty"`
-	OAuth     *OAuthConfig `json:"oauth,omitempty"`
+	Proxy     map[string]string `json:"proxy,omitempty"`
+	Harnesses []string          `json:"harnesses,omitempty"`
+	Sharing   string            `json:"sharing,omitempty"`
+	OAuth     *OAuthConfig      `json:"oauth,omitempty"`
+}
+
+// HarnessEnabled checks the global selection. An empty selection disables
+// all registered harnesses but leaves direct CLI connections available.
+func HarnessEnabled(selected []string, harness string) bool {
+	return harness == "" || slices.Contains(selected, harness)
 }
 
 // Allows reports whether an item is enabled for the named harness. An empty

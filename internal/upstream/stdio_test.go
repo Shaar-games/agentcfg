@@ -45,6 +45,8 @@ func TestUpstreamHelper(t *testing.T) {
 	case "oversized":
 		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", wire.MaxFrameSize+2))
 		os.Exit(0)
+	case "silent-exit":
+		os.Exit(7)
 	case "exit":
 		_ = writer.Write(wire.Result(wire.Raw(1), "last message"))
 		os.Exit(0)
@@ -99,7 +101,12 @@ func helperServer(t *testing.T, mode string) config.Server {
 
 func startTestTransport(t *testing.T, ctx context.Context, server config.Server) Transport {
 	t.Helper()
-	transport, err := Start(ctx, server, io.Discard)
+	return startTestTransportWithLogs(t, ctx, server, io.Discard)
+}
+
+func startTestTransportWithLogs(t *testing.T, ctx context.Context, server config.Server, stderr io.Writer) Transport {
+	t.Helper()
+	transport, err := Start(ctx, server, stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,6 +264,36 @@ func TestStdioMalformedAndOversizedFrames(t *testing.T) {
 	}
 }
 
+func TestStdioReportsReadFailureWithoutLoggingPayload(t *testing.T) {
+	for _, test := range []struct {
+		mode   string
+		reason string
+	}{
+		{mode: "silent-exit", reason: "stdout closed"},
+		{mode: "malformed", reason: "could not read a JSON-RPC frame from stdout"},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			server := helperServer(t, test.mode)
+			server.Name = "outlook-fixture"
+			var diagnostics bytes.Buffer
+			transport := startTestTransportWithLogs(t, context.Background(), server, &diagnostics)
+			if _, err := readResult(t, transport); err == nil {
+				t.Fatal("expected a read failure")
+			}
+			if _, err := readResult(t, transport); err == nil {
+				t.Fatal("expected the cached read failure")
+			}
+			closeTransport(t, transport)
+
+			want := fmt.Sprintf("agentcfg: MCP %q: %s (launcher %q, PID %d)\n",
+				server.Name, test.reason, filepath.Base(server.Command), transport.PID())
+			if got := diagnostics.String(); got != want {
+				t.Fatalf("diagnostic = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestStdioPreservesOutputOnExit(t *testing.T) {
 	transport := startTestTransport(t, context.Background(), helperServer(t, "exit"))
 	select {
@@ -273,7 +310,8 @@ func TestStdioPreservesOutputOnExit(t *testing.T) {
 }
 
 func TestStdioCloseUnblocksReadAndWrite(t *testing.T) {
-	transport := startTestTransport(t, context.Background(), helperServer(t, "blocked"))
+	var diagnostics bytes.Buffer
+	transport := startTestTransportWithLogs(t, context.Background(), helperServer(t, "blocked"), &diagnostics)
 	mustRead(t, transport)
 	writeDone, readDone := make(chan error, 1), make(chan error, 1)
 	go func() { writeDone <- transport.Write(rpcRequest(2, "echo", strings.Repeat("a", 2<<20))) }()
@@ -295,6 +333,9 @@ func TestStdioCloseUnblocksReadAndWrite(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("I/O stayed blocked")
 		}
+	}
+	if diagnostics.Len() != 0 {
+		t.Fatalf("explicit close logged a failure: %q", &diagnostics)
 	}
 }
 

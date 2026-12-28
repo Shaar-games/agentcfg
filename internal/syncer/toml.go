@@ -3,6 +3,7 @@ package syncer
 import (
 	"bytes"
 	"fmt"
+	"maps"
 
 	toml "github.com/pelletier/go-toml/v2"
 )
@@ -31,7 +32,7 @@ func splitBlock(data []byte) ([]byte, []byte, []byte, error) {
 	return data[:start], data[start:end], data[end:], nil
 }
 
-func editTOML(before []byte, desired map[string]map[string]any, previous map[string]string, previousBlock string) ([]byte, map[string]string, string, error) {
+func editTOML(before []byte, desired map[string]map[string]any, previous map[string]string, previousBlock string, preserved map[string]string) ([]byte, map[string]string, string, error) {
 	original := before
 	bom := []byte{0xef, 0xbb, 0xbf}
 	withBOM := bytes.HasPrefix(before, bom)
@@ -61,6 +62,17 @@ func editTOML(before []byte, desired map[string]map[string]any, previous map[str
 		entry, exists := entries[name]
 		if !exists || digest(entry) != expected {
 			return nil, nil, "", fmt.Errorf("managed MCP %q was modified manually", name)
+		}
+	}
+	// Codex owns one block, so retained entries must be included after verifying it.
+	if len(preserved) != 0 {
+		desired = maps.Clone(desired)
+		for name := range preserved {
+			entry, ok := entries[name].(map[string]any)
+			if !ok {
+				return nil, nil, "", fmt.Errorf("managed MCP %q is not a table", name)
+			}
+			desired[name] = entry
 		}
 	}
 	owned := map[string]string{}

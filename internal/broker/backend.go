@@ -32,40 +32,72 @@ type pending struct {
 }
 
 type backend struct {
-	name          string
-	isolated      bool
-	transport     upstream.Transport
-	ctx           context.Context
-	cancel        context.CancelFunc
-	timeout       time.Duration
-	closeOnce     sync.Once
-	cancellations chan wire.Message
-	authorization *authorizationRelay
+	name            string
+	isolated        bool
+	transport       upstream.Transport
+	ctx             context.Context
+	cancel          context.CancelFunc
+	timeoutNS       atomic.Int64
+	closeOnce       sync.Once
+	cancellations   chan wire.Message
+	authorization   *authorizationRelay
+	configID        string
+	started         time.Time
+	restarts        int
+	lastError       string
+	events          *eventLog
+	lastInitialized string
+	protocolVersion string
 
-	mu       sync.Mutex
-	peers    map[*peer]bool
-	pending  map[string]*pending
-	progress map[string]*pending
-	lastUsed time.Time
+	mu                  sync.Mutex
+	initRetry           retryState
+	discoveryRetry      retryState
+	isolatedHandshakeID string
+	peers               map[*peer]bool
+	pending             map[string]*pending
+	progress            map[string]*pending
+	lastUsed            time.Time
 
 	initMu      sync.Mutex
 	initResult  json.RawMessage
-	protocolEra uint8 // 0 unknown, 1 legacy handshake, 2 stateless 2026; guarded by initMu
+	protocolEra atomic.Uint32 // initMu serializes handshakes, status reads without waiting for authorization.
 }
 
 func newBackend(ctx context.Context, server config.Server, transport upstream.Transport, timeout time.Duration) *backend {
 	ctx, cancel := context.WithCancel(ctx)
 	b := &backend{
 		name: server.Name, isolated: server.Sharing == "isolated", transport: transport,
-		ctx: ctx, cancel: cancel, timeout: timeout,
+		ctx: ctx, cancel: cancel,
 		peers: make(map[*peer]bool), pending: make(map[string]*pending),
 		progress: make(map[string]*pending), lastUsed: time.Now(),
 		cancellations: make(chan wire.Message, maxPendingRequests),
 	}
+	b.setRequestTimeout(timeout)
 	go b.readLoop()
 	go b.expiryLoop()
 	go b.cancellationLoop()
 	return b
+}
+
+func (b *backend) requestTimeout() time.Duration {
+	return time.Duration(b.timeoutNS.Load())
+}
+
+func (b *backend) setRequestTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		b.timeoutNS.Store(int64(timeout))
+	}
+}
+
+func (b *backend) protocolName() string {
+	switch b.protocolEra.Load() {
+	case 1:
+		return "legacy"
+	case 2:
+		return "2026"
+	default:
+		return ""
+	}
 }
 
 func (b *backend) attach(p *peer) error {
@@ -128,13 +160,19 @@ func (b *backend) close() {
 }
 
 func (b *backend) handle(p *peer, message wire.Message) {
+	method := message.Method()
 	if b.isolated {
+		if message.HasID() && (method == "initialize" || method == "server/discover") {
+			b.mu.Lock()
+			b.isolatedHandshakeID = string(message.ID())
+			b.mu.Unlock()
+		}
 		if err := b.transport.Write(message); err != nil {
+			b.recordError("MCP write failed")
 			p.close()
 		}
 		return
 	}
-	method := message.Method()
 	if method == "initialize" && message.HasID() {
 		if !p.initialized.CompareAndSwap(0, 1) {
 			p.send(wire.Error(message.ID(), -32600, "initialize already received on this connection"))
@@ -168,12 +206,12 @@ func (b *backend) handle(p *peer, message wire.Message) {
 	}
 	if p.initialized.Load() == 0 && wire.IsModernRequest(message) {
 		b.initMu.Lock()
-		if b.protocolEra == 1 {
+		if b.protocolEra.Load() == 1 {
 			b.initMu.Unlock()
 			p.send(wire.Error(message.ID(), -32601, "upstream uses legacy MCP; reconnect with initialize or configure sharing=isolated"))
 			return
 		}
-		b.protocolEra = 2
+		b.protocolEra.Store(2)
 		p.initialized.Store(2)
 		b.initMu.Unlock()
 	}
@@ -217,12 +255,15 @@ func (b *backend) initialize(p *peer, message wire.Message) {
 		return
 	default:
 	}
-	if b.protocolEra == 2 {
+	if b.protocolEra.Load() == 2 {
 		p.initialized.Store(0)
 		p.send(wire.Error(message.ID(), -32601, "upstream uses stateless MCP 2026; configure sharing=isolated for legacy clients"))
 		return
 	}
 	if b.initResult == nil {
+		if b.handshakePaused(&b.initRetry, p, message) {
+			return
+		}
 		result, err := b.initializeUpstream(p, message)
 		if err != nil {
 			p.initialized.Store(0)
@@ -230,17 +271,27 @@ func (b *backend) initialize(p *peer, message wire.Message) {
 			return
 		}
 		if result["error"] != nil {
+			b.handshakeFailed(&b.initRetry, "MCP initialization failed")
 			result["id"] = message.ID()
 			p.initialized.Store(0)
 			p.send(result)
 			return
 		}
-		b.initResult = sanitizeCapabilities(result["result"])
-		b.protocolEra = 1
-		if err := b.transport.Write(wire.Notification("notifications/initialized", nil)); err != nil {
+		version := negotiatedVersion(result["result"])
+		if version == "" {
+			b.recordError("invalid MCP initialization response")
+			// A malformed success may already have initialized the upstream.
 			b.close()
 			return
 		}
+		b.initResult = sanitizeCapabilities(result["result"])
+		if err := b.transport.Write(wire.Notification("notifications/initialized", nil)); err != nil {
+			b.recordError("MCP initialized notification failed")
+			b.close()
+			return
+		}
+		b.protocolEra.Store(1)
+		b.initialized(version)
 	}
 	p.initialized.Store(2)
 	p.send(wire.Message{"jsonrpc": wire.Raw("2.0"), "id": message.ID(), "result": b.initResult})
@@ -258,9 +309,12 @@ func (b *backend) discover(p *peer, message wire.Message) {
 		return
 	default:
 	}
-	if b.protocolEra == 1 {
+	if b.protocolEra.Load() == 1 {
 		p.initialized.Store(0)
 		p.send(wire.Error(message.ID(), -32601, "server/discover unavailable after legacy MCP initialization"))
+		return
+	}
+	if b.handshakePaused(&b.discoveryRetry, p, message) {
 		return
 	}
 	replies := make(chan wire.Message, 1)
@@ -281,13 +335,13 @@ func (b *backend) discover(p *peer, message wire.Message) {
 		// A real upstream result has already removed its pending request.
 		defer cancellable.CancelRequest(request.upstreamID)
 	}
-	limit := b.timeout
+	limit := b.requestTimeout()
 	if limit > 5*time.Second {
 		limit = 5 * time.Second
 	}
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
-	deadline := time.Now().Add(b.timeout)
+	deadline := time.Now().Add(b.requestTimeout())
 	extended := false
 	var response wire.Message
 waiting:
@@ -313,6 +367,7 @@ waiting:
 			b.mu.Lock()
 			b.removeLocked(string(request.upstreamID), request)
 			b.mu.Unlock()
+			b.handshakeFailed(&b.discoveryRetry, "MCP discovery timed out")
 			p.initialized.Store(0)
 			p.send(wire.Error(message.ID(), -32001, "modern MCP discovery timed out; legacy initialization may be available"))
 			return
@@ -324,31 +379,27 @@ waiting:
 	}
 	response["id"] = message.ID()
 	if response["error"] != nil {
+		var failure struct{ Code int }
+		if json.Unmarshal(response["error"], &failure) == nil && (failure.Code == -32000 || failure.Code == -32001) {
+			b.handshakeFailed(&b.discoveryRetry, "MCP discovery failed")
+		}
 		p.initialized.Store(0)
 		p.send(response)
 		return
 	}
-	var result struct {
-		SupportedVersions []string `json:"supportedVersions"`
-	}
-	if json.Unmarshal(response["result"], &result) != nil {
+	supported, err := wire.SupportsModern(response["result"])
+	if err != nil {
 		p.initialized.Store(0)
 		p.send(wire.Error(message.ID(), -32600, "invalid MCP discovery response"))
 		return
 	}
-	supported := false
-	for _, v := range result.SupportedVersions {
-		if v == wire.ModernProtocolVersion {
-			supported = true
-			break
-		}
-	}
 	if !supported {
 		p.initialized.Store(0)
-		p.send(wire.Error(message.ID(), -32601, "upstream does not advertise MCP 2026-07-28"))
+		p.send(wire.Error(message.ID(), -32601, "upstream does not advertise MCP "+wire.ModernProtocolVersion))
 		return
 	}
-	b.protocolEra = 2
+	b.protocolEra.Store(2)
+	b.initialized(wire.ModernProtocolVersion)
 	p.initialized.Store(2)
 	p.send(response)
 }
@@ -407,7 +458,7 @@ func hasTaskRequest(message wire.Message) bool {
 func (b *backend) forward(owner *peer, message wire.Message, reply chan wire.Message) (*pending, error) {
 	request := &pending{owner: owner, originalID: append(json.RawMessage(nil), message.ID()...),
 		upstreamID: wire.Raw(fmt.Sprintf("agentcfg-%d", nextRequest.Add(1))),
-		deadline:   time.Now().Add(b.timeout), reply: reply, initialize: message.Method() == "initialize"}
+		deadline:   time.Now().Add(b.requestTimeout()), reply: reply, initialize: message.Method() == "initialize"}
 	forwarded := message.Clone()
 	forwarded["id"] = request.upstreamID
 	remapProgress(forwarded, request)
@@ -429,6 +480,7 @@ func (b *backend) forward(owner *peer, message wire.Message, reply chan wire.Mes
 	}
 	b.mu.Unlock()
 	if err := b.transport.Write(forwarded); err != nil {
+		b.recordError("MCP write failed")
 		b.mu.Lock()
 		b.removeLocked(key, request)
 		b.mu.Unlock()
@@ -473,6 +525,9 @@ func (b *backend) readLoop() {
 			message, err = b.transport.Read()
 		}
 		if err != nil {
+			if b.ctx.Err() == nil {
+				b.recordError("MCP transport disconnected")
+			}
 			return
 		}
 		b.routeFrom(message, parentID)
@@ -488,6 +543,7 @@ func (b *backend) route(message wire.Message) {
 // boundary for notifications that don't contain their own request ID.
 func (b *backend) routeFrom(message wire.Message, parentID json.RawMessage) {
 	if b.isolated {
+		b.observeIsolatedResponse(message)
 		b.broadcast(message)
 		return
 	}
@@ -525,6 +581,9 @@ func (b *backend) routeFrom(message wire.Message, parentID json.RawMessage) {
 	}
 	b.mu.Unlock()
 	if request != nil {
+		if message["error"] != nil && request.reply == nil {
+			b.recordError("MCP request failed")
+		}
 		message["id"] = request.originalID
 		b.deliver(request, message)
 	}
@@ -675,12 +734,14 @@ func (b *backend) expire(now time.Time) {
 	}
 	b.mu.Unlock()
 	if expiredInitialize {
+		b.recordError("MCP initialization timed out")
 		// An unfinished initialize cannot be cancelled or safely retried on the
 		// same transport. A later connection must acquire a fresh backend.
 		b.close()
 		return
 	}
 	for _, request := range expired {
+		b.recordError("MCP request timed out")
 		b.deliver(request, wire.Error(request.originalID, -32001, "MCP request timed out; the operation may already have run and is not retried"))
 		b.cancelRequest(request, "agentcfg request timeout")
 	}

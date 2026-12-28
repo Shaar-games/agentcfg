@@ -11,11 +11,11 @@ import (
 func (l *loader) loadPlugins() {
 	path := filepath.Join(l.agents, "plugins")
 	entries, err := os.ReadDir(path)
-	if os.IsNotExist(err) {
+	if missingSource(path, err) {
 		return
 	}
 	if err != nil {
-		l.warn(path, err)
+		l.fault(path, err)
 		return
 	}
 	names := map[string]string{}
@@ -23,70 +23,109 @@ func (l *loader) loadPlugins() {
 		candidate := filepath.Join(path, entry.Name())
 		root, err := resolveExisting(candidate)
 		if err != nil {
-			l.warn(candidate, err)
+			l.fault(candidate, err)
+			if entry.IsDir() {
+				l.config.Plugins = append(l.config.Plugins, PluginSummary{Path: candidate, Fault: err.Error()})
+			}
 			continue
 		}
 		info, err := os.Stat(root)
 		if err != nil {
-			l.warn(candidate, err)
+			l.fault(candidate, err)
+			if entry.IsDir() {
+				l.config.Plugins = append(l.config.Plugins, PluginSummary{Path: root, Fault: err.Error()})
+			}
 			continue
 		}
 		if !info.IsDir() {
 			continue
 		}
-		name, err := l.loadManifest(root)
+		summary, err := l.loadManifest(root)
 		if err != nil {
-			l.warn(candidate, err)
+			summary.Path = root
+			summary.Fault = err.Error()
+			l.config.Plugins = append(l.config.Plugins, summary)
+			l.fault(candidate, err)
 			continue
 		}
-		if previous, exists := names[name]; exists {
-			l.warn(candidate, fmt.Errorf("duplicate plugin name %q; keeping %s (directory order)", name, previous))
+		if previous, exists := names[summary.Name]; exists {
+			err = fmt.Errorf("duplicate plugin name %q; keeping %s (directory order)", summary.Name, previous)
+			summary.Fault = err.Error()
+			l.config.Plugins = append(l.config.Plugins, summary)
+			l.fault(candidate, err)
 			continue
 		}
-		names[name] = candidate
+		names[summary.Name] = candidate
 		l.pluginRoots = append(l.pluginRoots, root)
-		l.loadPluginServers(root, name)
-		l.loadSkills(filepath.Join(candidate, "skills"), name, candidate, false)
+		before := len(l.config.LoadFaults)
+		l.loadComponents(summary, candidate)
+		if len(l.config.LoadFaults) > before {
+			summary.Fault = "one or more components failed validation"
+		}
+		l.config.Plugins = append(l.config.Plugins, summary)
 	}
 }
 
-func (l *loader) loadManifest(root string) (string, error) {
+// CheckPlugin validates a candidate in isolation before it is published.
+func CheckPlugin(sourceRoot, dir string) (PluginSummary, error) {
+	root, err := resolveExisting(dir)
+	if err != nil {
+		return PluginSummary{}, err
+	}
+	l := loader{config: &Config{Root: sourceRoot, Servers: map[string]Server{}}}
+	summary, err := l.loadManifest(root)
+	if err != nil {
+		return summary, err
+	}
+	l.loadComponents(summary, dir)
+	if len(l.config.LoadFaults) != 0 {
+		return summary, fmt.Errorf("%s", strings.Join(l.config.LoadFaults, "; "))
+	}
+	return summary, nil
+}
+
+func (l *loader) loadComponents(summary PluginSummary, candidate string) {
+	l.loadPluginServers(summary)
+	l.loadSkills(filepath.Join(candidate, "skills"), summary.Name, candidate, summary.Schema == pluginSchemaV11)
+}
+
+func (l *loader) loadManifest(root string) (PluginSummary, error) {
+	summary := PluginSummary{Path: root}
 	path, err := linkedReadPath(root, filepath.Join(root, "plugin.json"), false)
 	if err != nil {
-		return "", fmt.Errorf("plugin.json: %w", err)
+		return summary, fmt.Errorf("plugin.json: %w", err)
 	}
 	data, err := readBounded(path)
 	if err != nil {
-		return "", fmt.Errorf("plugin.json: %w", err)
+		return summary, fmt.Errorf("plugin.json: %w", err)
 	}
 	fields, err := object(data)
 	if err != nil {
-		return "", fmt.Errorf("plugin.json: %w", err)
+		return summary, fmt.Errorf("plugin.json: %w", err)
 	}
 	schema, err := stringField(fields, "$schema", true)
 	if err != nil {
-		return "", err
+		return summary, err
 	}
-	if schema != pluginSchema {
-		return "", fmt.Errorf("unsupported plugin $schema %q; expected %s", schema, pluginSchema)
+	summary.Schema = schema
+	if schema == pluginSchemaV11 && !within(root, path) {
+		return summary, fmt.Errorf("plugin.json escapes the plugin root")
+	}
+	if !SupportedPluginSchema(schema) {
+		return summary, fmt.Errorf("unsupported plugin $schema %q; expected %s or %s", schema, pluginSchema, pluginSchemaV11)
 	}
 	name, err := stringField(fields, "name", true)
 	if err != nil {
-		return "", err
+		return summary, err
 	}
-	if !validPluginName(name) {
-		return "", fmt.Errorf("plugin name must be 1-64 lowercase ASCII letters, numbers, dots or hyphens; alphanumeric ends; no -- or ..")
+	summary.Name = name
+	if !ValidPluginName(name) {
+		return summary, fmt.Errorf("plugin name must be 1-64 lowercase ASCII letters, numbers, dots or hyphens; alphanumeric ends; no -- or ..")
 	}
 	if err = validateManifestMetadata(fields); err != nil {
-		return "", err
+		return summary, err
 	}
-	known := map[string]bool{"$schema": true, "name": true, "version": true, "description": true,
-		"author": true, "homepage": true, "repository": true, "license": true, "keywords": true, "extensions": true}
-	for _, key := range sortedKeys(fields) {
-		if !known[key] {
-			l.warn(path, fmt.Errorf("unknown manifest field %q ignored; use extensions for client-owned data", key))
-		}
-	}
+	l.applyManifestDetails(&summary, root, path, fields)
 	if raw, exists := fields["extensions"]; exists {
 		var extensions map[string]json.RawMessage
 		if json.Unmarshal(raw, &extensions) != nil || extensions == nil {
@@ -95,10 +134,16 @@ func (l *loader) loadManifest(root string) (string, error) {
 		// No extension namespace is implemented. Its values are deliberately
 		// not validated and cannot replace portable component locations.
 	}
-	return name, nil
+	return summary, nil
 }
 
-func validPluginName(name string) bool {
+// SupportedPluginSchema recognizes the exact published manifest identifiers.
+func SupportedPluginSchema(schema string) bool {
+	return schema == pluginSchema || schema == pluginSchemaV11
+}
+
+// ValidPluginName checks the portable identifier before it is used as a path.
+func ValidPluginName(name string) bool {
 	if len(name) < 1 || len(name) > 64 || strings.Contains(name, "--") || strings.Contains(name, "..") {
 		return false
 	}
@@ -115,7 +160,7 @@ func validPluginName(name string) bool {
 }
 
 func validateManifestMetadata(fields map[string]json.RawMessage) error {
-	for _, key := range []string{"version", "description", "homepage", "repository", "license"} {
+	for _, key := range []string{"version", "displayName", "description", "homepage", "repository", "license", "privacyPolicyUrl", "termsOfServiceUrl"} {
 		if _, err := stringField(fields, key, false); err != nil {
 			return err
 		}
@@ -140,25 +185,29 @@ func validateManifestMetadata(fields map[string]json.RawMessage) error {
 	return nil
 }
 
-func (l *loader) loadPluginServers(root, name string) {
+func (l *loader) loadPluginServers(summary PluginSummary) {
+	root := summary.Path
 	location := filepath.Join(root, "mcp.json")
 	if _, err := os.Lstat(location); os.IsNotExist(err) {
 		return
 	}
 	path, err := linkedReadPath(root, location, false)
+	if err == nil && summary.Schema == pluginSchemaV11 && !within(root, path) {
+		err = fmt.Errorf("mcp.json escapes the plugin root")
+	}
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
 	data, err := readBounded(path)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
-	entries, err := serverDocument(data, true)
+	entries, err := serverDocument(data, summary.Schema)
 	if err != nil {
-		l.warn(location, err)
+		l.fault(location, err)
 		return
 	}
-	l.loadServerEntries(entries, location, root, name)
+	l.loadServerEntries(entries, location, summary)
 }

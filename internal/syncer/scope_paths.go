@@ -103,6 +103,9 @@ func normalizeManifestPaths(old manifest, base string) (manifest, error) {
 	if old.Configs, err = normalizeManifestMap(base, "config", old.Configs); err != nil {
 		return old, err
 	}
+	if old.ConfigPlugins, err = normalizeManifestMap(base, "plugin ownership", old.ConfigPlugins); err != nil {
+		return old, err
+	}
 	if old.Blocks, err = normalizeManifestMap(base, "TOML block", old.Blocks); err != nil {
 		return old, err
 	}

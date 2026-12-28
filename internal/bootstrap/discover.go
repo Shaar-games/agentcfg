@@ -33,6 +33,15 @@ var targets = []target{
 // Discover examines only explicit, user-scope locations beneath home. It never
 // infers a home from the current directory, environment or os.UserHomeDir.
 func Discover(home string) (*Plan, error) {
+	return discover(home, true)
+}
+
+// DiscoverServers reads native client settings without walking skill trees.
+func DiscoverServers(home string) (*Plan, error) {
+	return discover(home, false)
+}
+
+func discover(home string, includeSkills bool) (*Plan, error) {
 	if strings.TrimSpace(home) == "" || !filepath.IsAbs(home) {
 		return nil, errors.New("bootstrap discovery requires an explicit absolute home directory")
 	}
@@ -87,6 +96,9 @@ func Discover(home string) (*Plan, error) {
 		}
 		for _, source := range configs {
 			discoverServers(root, plan, target, source)
+		}
+		if !includeSkills {
+			target.skills = nil
 		}
 		for _, relative := range target.skills {
 			source := filepath.Join(absolute, filepath.FromSlash(relative))

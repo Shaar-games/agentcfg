@@ -74,6 +74,19 @@ func TestModernDirectRequestWithoutDiscover(t *testing.T) {
 	}
 }
 
+func TestDiscoveryCooldownStillAllowsLegacyInitialization(t *testing.T) {
+	b, transport := setupBackend(t, false, time.Second)
+	p := attachTestPeer(t, b)
+	b.mu.Lock()
+	b.discoveryRetry.retryAt = time.Now().Add(time.Minute)
+	b.mu.Unlock()
+	b.handle(p.peer, modernMessage(1, "server/discover", nil))
+	if response := p.read(t); response["error"] == nil || transport.discovers.Load() != 0 {
+		t.Fatalf("discovery was not paused: %v", response)
+	}
+	initializePeer(t, b, p)
+}
+
 func TestMixedProtocolErasDoNotShareOneBackend(t *testing.T) {
 	b, _ := setupBackend(t, false, time.Second)
 	modern, legacy := attachTestPeer(t, b), attachTestPeer(t, b)
