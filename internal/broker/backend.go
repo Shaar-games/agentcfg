@@ -60,7 +60,7 @@ type backend struct {
 
 	initMu      sync.Mutex
 	initResult  json.RawMessage
-	protocolEra uint8 // 0 unknown, 1 legacy handshake, 2 stateless 2026; guarded by initMu
+	protocolEra atomic.Uint32 // initMu serializes handshakes, status reads without waiting for authorization.
 }
 
 func newBackend(ctx context.Context, server config.Server, transport upstream.Transport, timeout time.Duration) *backend {
@@ -90,12 +90,7 @@ func (b *backend) setRequestTimeout(timeout time.Duration) {
 }
 
 func (b *backend) protocolName() string {
-	// Status must not wait out an initialize that holds initMu across authorization.
-	if !b.initMu.TryLock() {
-		return ""
-	}
-	defer b.initMu.Unlock()
-	switch b.protocolEra {
+	switch b.protocolEra.Load() {
 	case 1:
 		return "legacy"
 	case 2:
@@ -211,12 +206,12 @@ func (b *backend) handle(p *peer, message wire.Message) {
 	}
 	if p.initialized.Load() == 0 && wire.IsModernRequest(message) {
 		b.initMu.Lock()
-		if b.protocolEra == 1 {
+		if b.protocolEra.Load() == 1 {
 			b.initMu.Unlock()
 			p.send(wire.Error(message.ID(), -32601, "upstream uses legacy MCP; reconnect with initialize or configure sharing=isolated"))
 			return
 		}
-		b.protocolEra = 2
+		b.protocolEra.Store(2)
 		p.initialized.Store(2)
 		b.initMu.Unlock()
 	}
@@ -260,7 +255,7 @@ func (b *backend) initialize(p *peer, message wire.Message) {
 		return
 	default:
 	}
-	if b.protocolEra == 2 {
+	if b.protocolEra.Load() == 2 {
 		p.initialized.Store(0)
 		p.send(wire.Error(message.ID(), -32601, "upstream uses stateless MCP 2026; configure sharing=isolated for legacy clients"))
 		return
@@ -290,12 +285,12 @@ func (b *backend) initialize(p *peer, message wire.Message) {
 			return
 		}
 		b.initResult = sanitizeCapabilities(result["result"])
-		b.protocolEra = 1
 		if err := b.transport.Write(wire.Notification("notifications/initialized", nil)); err != nil {
 			b.recordError("MCP initialized notification failed")
 			b.close()
 			return
 		}
+		b.protocolEra.Store(1)
 		b.initialized(version)
 	}
 	p.initialized.Store(2)
@@ -314,7 +309,7 @@ func (b *backend) discover(p *peer, message wire.Message) {
 		return
 	default:
 	}
-	if b.protocolEra == 1 {
+	if b.protocolEra.Load() == 1 {
 		p.initialized.Store(0)
 		p.send(wire.Error(message.ID(), -32601, "server/discover unavailable after legacy MCP initialization"))
 		return
@@ -403,7 +398,7 @@ waiting:
 		p.send(wire.Error(message.ID(), -32601, "upstream does not advertise MCP "+wire.ModernProtocolVersion))
 		return
 	}
-	b.protocolEra = 2
+	b.protocolEra.Store(2)
 	b.initialized(wire.ModernProtocolVersion)
 	p.initialized.Store(2)
 	p.send(response)

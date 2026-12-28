@@ -517,7 +517,12 @@ func TestStatusReportsIdentityProtocolAndRestarts(t *testing.T) {
 	modernPeer := attachTestPeer(t, modernBackend)
 	modernBackend.handle(modernPeer.peer, modernMessage(7, "tools/call", map[string]any{"name": "lookup"}))
 	_ = nextWrite(t, modernTransport)
+	// Another peer can hold the handshake lock after a protocol was negotiated.
+	legacyBackend.initMu.Lock()
+	modernBackend.initMu.Lock()
 	status := s.status()
+	modernBackend.initMu.Unlock()
+	legacyBackend.initMu.Unlock()
 	if status.Proxy != CurrentProxy() {
 		t.Fatalf("proxy snapshot changed: %+v", status.Proxy)
 	}

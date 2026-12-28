@@ -564,8 +564,8 @@ func (s *server) status() Status {
 		if b.ctx.Err() != nil {
 			continue
 		}
-		protocol := b.protocolName()
 		b.mu.Lock()
+		protocol := b.protocolName()
 		version := b.protocolVersion
 		if protocol == "2026" {
 			version = wire.ModernProtocolVersion
