@@ -161,21 +161,20 @@ func (g gitCLI) resolveRef(ctx context.Context, dir, ref string) (string, error)
 	if err := validateRef(ref); err != nil {
 		return "", err
 	}
-	candidates := []string{
-		"refs/remotes/origin/" + ref + "^{commit}",
-		"refs/tags/" + ref + "^{commit}",
-		ref + "^{commit}",
+	candidates := []string{ref}
+	if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+		// Fetch advances the remote-tracking ref, not the clone's local branch.
+		candidates[0] = "refs/remotes/origin/" + branch
+	} else if !strings.HasPrefix(ref, "refs/") {
+		candidates = []string{"refs/remotes/origin/" + ref, "refs/tags/" + ref, ref}
 	}
 	var last error
 	for _, candidate := range candidates {
-		out, err := g.run(ctx, dir, "rev-parse", "--verify", "--quiet", candidate)
+		out, err := g.run(ctx, dir, "rev-parse", "--verify", "--quiet", candidate+"^{commit}")
 		if err == nil {
 			return normalizeHash(out)
 		}
 		last = err
-	}
-	if last == nil {
-		last = errors.New("not found")
 	}
 	return "", fmt.Errorf("cannot resolve ref %q: %v", ref, last)
 }

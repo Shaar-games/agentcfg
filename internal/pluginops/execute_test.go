@@ -196,6 +196,22 @@ func TestUpdateNeverActivatesInvalidCommit(t *testing.T) {
 	}
 }
 
+func TestUpdateQualifiedBranch(t *testing.T) {
+	root, repo := t.TempDir(), newRepo(t)
+	commitManifest(t, repo, "demo", "1", "init")
+	const ref = "refs/heads/main"
+	if _, _, err := runPlugin(t, root, "plugin", "install", repo, "--ref", ref); err != nil {
+		t.Fatal(err)
+	}
+	next := commitManifest(t, repo, "demo", "2", "advance main")
+	if _, _, err := runPlugin(t, root, "plugin", "update", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := readSources(t, root)["demo"]; rec["ref"] != ref || rec["commit"] != next {
+		t.Fatalf("updated provenance = %#v, want %s at %s", rec, ref, next)
+	}
+}
+
 func TestInstallRefAndListOrder(t *testing.T) {
 	requireGit(t)
 	root := t.TempDir()
